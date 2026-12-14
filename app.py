@@ -74,7 +74,7 @@ def cycle():
    try:
     req=urllib.request.Request(os.getenv('AI_URL','https://api.openai.com/v1/chat/completions'),data=json.dumps({'model':os.environ['AI_MODEL'],'messages':[{'role':'user','content':prompt}],'max_tokens':600}).encode(),headers={'Authorization':'Bearer '+os.environ['AI_KEY'],'Content-Type':'application/json'})
     with urllib.request.urlopen(req,timeout=60) as r: body=json.load(r)['choices'][0]['message']['content']
-   except Exception as e: body='Provider request failed: '+type(e).__name__
+   except Exception as e: body='Provider request failed: '+type(e).__name__+' | HTTP status: '+str(getattr(e,'code','N/A'))
    with db() as c: c.execute('INSERT INTO logs(role,body) VALUES(?,?)',(role,body))
    if body.startswith('Provider request failed'): break
    for line in body.splitlines():
