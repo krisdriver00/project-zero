@@ -11,8 +11,13 @@ with db() as c:
  c.executescript("CREATE TABLE IF NOT EXISTS agents(role TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS motions(id INTEGER PRIMARY KEY, proposer TEXT, role TEXT, reason TEXT, status TEXT DEFAULT 'open', created DEFAULT CURRENT_TIMESTAMP); CREATE TABLE IF NOT EXISTS votes(motion INTEGER, role TEXT, agree INTEGER, reason TEXT, PRIMARY KEY(motion,role)); CREATE TABLE IF NOT EXISTS electorate(motion INTEGER, role TEXT, PRIMARY KEY(motion,role));")
  c.executemany('INSERT OR IGNORE INTO agents VALUES(?)',[(r,) for r in roles])
 def ask(prompt):
- req=urllib.request.Request(os.getenv('AI_URL','https://api.openai.com/v1/chat/completions'),data=json.dumps({'model':os.environ['AI_MODEL'],'messages':[{'role':'user','content':prompt}],'max_tokens':600}).encode(),headers={'Authorization':'Bearer '+os.environ['AI_KEY'],'Content-Type':'application/json'})
- with urllib.request.urlopen(req,timeout=60) as r: return json.load(r)['choices'][0]['message']['content']
+ model=os.environ['AI_MODEL'].strip()
+ url='https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent'
+ payload={'contents':[{'parts':[{'text':prompt}]}]}
+ req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers={'x-goog-api-key':os.environ['AI_KEY'].strip(),'Content-Type':'application/json'})
+ with urllib.request.urlopen(req,timeout=60) as r:
+  result=json.load(r)
+  return ''.join(p.get('text','') for p in result['candidates'][0]['content']['parts'] if not p.get('thought',False))
 def propose(proposer,role,reason):
  role=role.strip()[:60]; reason=reason.strip()[:2000]
  if not role or not reason: return
@@ -72,8 +77,7 @@ def cycle():
    if not s['running'] or not s['configured']: break
    prompt=f'You are Project Zero {role}. Goal: first £25 genuine revenue, zero external funding, no debt, no deceptive or illegal activity. Reinvest only cleared funds after reserves. You have no external execution tools. Produce a concrete next deliverable or proposal, never claim actions or revenue occurred. To propose a new unpaid AI role, put HIRE: role | reason on its own line. Coordinate using recent logs. Balance in pennies: {s["balance"]}. Recent logs: '+json.dumps(s['logs'][:12])[:18000]
    try:
-    req=urllib.request.Request(os.getenv('AI_URL','https://api.openai.com/v1/chat/completions'),data=json.dumps({'model':os.environ['AI_MODEL'],'messages':[{'role':'user','content':prompt}],'max_tokens':600}).encode(),headers={'Authorization':'Bearer '+os.environ['AI_KEY'],'Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=60) as r: body=json.load(r)['choices'][0]['message']['content']
+      body=ask(prompt)
    except Exception as e: body='Provider request failed: '+type(e).__name__+' | HTTP status: '+str(getattr(e,'code','N/A'))
    with db() as c: c.execute('INSERT INTO logs(role,body) VALUES(?,?)',(role,body))
    if body.startswith('Provider request failed'): break
