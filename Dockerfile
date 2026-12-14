@@ -3,7 +3,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
-ENV PORT=8080 DB_PATH=/data/zero.db
-RUN mkdir /data
+ENV PORT=8080
 EXPOSE 8080
 CMD ["python","app.py"]
