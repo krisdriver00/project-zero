@@ -1,4 +1,4 @@
-"""Project Zero v1.1.2. Existing database tables are migrated additively."""
+"""Project Zero v1.1.3. Existing database tables are migrated additively."""
 import os, json, time, threading, hmac, base64, re, sqlite3, urllib.request, urllib.parse, html, csv, io, secrets, hashlib
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -324,21 +324,39 @@ def provider_request(provider,req,structured,reservation=None,probe=False):
                 log(c,'System','OpenRouter paused: free-model or zero-cost response metadata could not be verified. Owner check required.')
             raise ProviderError('OpenRouter','cost/model verification failed',False)
 
+    failure_detail='Incomplete or unexpected response structure'
     try:
         if provider=='Gemini':
-            parts=result.get('candidates',[{}])[0].get('content',{}).get('parts',[])
+            candidate=result.get('candidates',[{}])[0]
+            if candidate.get('finishReason')=='MAX_TOKENS':
+                failure_detail='Reply truncated at the output token limit';raise ValueError()
+            parts=candidate.get('content',{}).get('parts',[])
             out=''.join(p.get('text','') for p in parts if not p.get('thought'))
         else:
             choice=result['choices'][0]
-            if choice.get('finish_reason')=='length': raise ValueError('Truncated response')
+            if choice.get('finish_reason')=='length':
+                failure_detail='Reply truncated at the output token limit'
+                usage_meta=result.get('usage',{})
+                reasoning=usage_meta.get('completion_tokens_details',{}).get('reasoning_tokens') if isinstance(usage_meta,dict) and isinstance(usage_meta.get('completion_tokens_details'),dict) else None
+                if type(reasoning) is int and 0<=reasoning<=1000000:failure_detail+='; reasoning tokens used: '+str(reasoning)
+                raise ValueError()
+            if choice.get('finish_reason') in ('content_filter','error','tool_calls'):
+                failure_detail='Model did not finish with a usable text reply';raise ValueError()
             out=choice['message']['content']
-        if not isinstance(out,str) or not out.strip(): raise ValueError('Empty response')
+        if not isinstance(out,str) or not out.strip():
+            failure_detail='Model returned no final answer text';raise ValueError()
         value=out
         if structured:
+            failure_detail='Model output was not valid JSON'
             out=re.sub(r'^\s*```(?:json)?\s*|\s*```\s*$','',out.strip(),flags=re.I)
             value=json.loads(out)
-            if not isinstance(value,dict): raise ValueError('Expected JSON object')
+            if not isinstance(value,dict):
+                failure_detail='Model returned JSON but not the required object';raise ValueError()
     except (ValueError,TypeError,KeyError,IndexError,AttributeError):
+        with db(True) as c:
+            detail=provider+' invalid response — '+failure_detail
+            setval(c,'provider_diagnostic:'+provider,detail)
+            log(c,'System',detail)
         raise provider_failure(provider,'invalid response') from None
     with db(True) as c:
         last=setting(c,'last_provider','')
@@ -404,7 +422,7 @@ def ask_openrouter(prompt,structured,probe=False):
     if len(prompt.encode('utf-8'))>22000: raise Stop('OpenRouter safe prompt budget exceeded')
     reserve_call(provider='openrouter')
     payload={'model':OPENROUTER_MODEL,'messages':[{'role':'user','content':prompt}],
-             'max_tokens':2048,'temperature':0.4,
+             'max_tokens':2048 if probe else 4096,'temperature':0.3,
              'provider':{'require_parameters':True,'data_collection':'deny','zdr':True,
                          'max_price':{'prompt':0,'completion':0}}}
     if structured: payload['response_format']={'type':'json_object'}
@@ -1387,7 +1405,7 @@ def work_step(defer_private=False):
         for k in ('owner_message','owner_conversation','requested_file','memory','advice','orders','approval_updates'):
             slim[k]=None if k=='owner_message' else []
         full_context=json.dumps(context,default=str,ensure_ascii=False)
-        router_prompt=prompt[:-len(full_context)]+json.dumps(slim,default=str,ensure_ascii=False)
+        router_prompt=prompt[:-len(full_context)]+json.dumps(slim,default=str,ensure_ascii=False)+'\nFor this free-provider turn: return one useful concrete action at most, a concise summary and strictly valid JSON. Reserve room for the complete actual deliverable and closing JSON braces. If blocked, return a concise wait response rather than a long plan.'
     task='owner' if inbox else 'strategy' if role in ('CEO','Finance','Development') else 'routine'
     ans=ask_task(prompt,task,eligible=router_ok,fallback_prompt=fallback_prompt,openrouter_prompt=router_prompt)
     summary=clean(ans.get('summary'),1200)

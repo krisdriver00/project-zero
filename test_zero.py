@@ -455,6 +455,27 @@ class TestZero(unittest.TestCase):
    self.assertGreaterEqual(s['providers']['openrouter']['cooldown'],699)
    self.assertIn('Test not sent',self.post('provider-test',provider='OpenRouter').json()['result'])
    self.assertEqual(call.call_count,1)
+ def test_openrouter_truncated_output_is_diagnosed_and_rejected(self):
+  import io,json
+  self.post('toggle',running=True)
+  result={'model':'test-model:free','choices':[{'finish_reason':'length','message':{'content':None}}],'usage':{'cost':0,'completion_tokens_details':{'reasoning_tokens':2046}}}
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or'}),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(result).encode())) as call:
+   with self.assertRaises(z.ProviderError):z.ask_openrouter('public test',True)
+   self.assertEqual(json.loads(call.call_args.args[0].data)['max_tokens'],4096)
+   self.assertEqual(json.loads(call.call_args.args[0].data)['provider']['max_price'],{'prompt':0,'completion':0})
+   status=self.get()['providers']
+   self.assertIn('truncated at the output token limit',status['diagnostics']['OpenRouter']['last_error'])
+   self.assertIn('2046',status['diagnostics']['OpenRouter']['last_error'])
+   self.assertEqual(status['last'],'')
+ def test_openrouter_bad_json_diagnostic_never_logs_response(self):
+  import io,json
+  self.post('toggle',running=True)
+  result={'model':'test-model:free','choices':[{'finish_reason':'stop','message':{'content':'not JSON sensitive-text'}}],'usage':{'cost':0}}
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or'}),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(result).encode())):
+   with self.assertRaises(z.ProviderError):z.ask_openrouter('public test',True)
+   s=self.get()
+   self.assertIn('not valid JSON',s['providers']['diagnostics']['OpenRouter']['last_error'])
+   self.assertNotIn('sensitive-text',json.dumps(s))
  def test_openrouter_free_route_and_accounting(self):
   import io,json
   self.post('toggle',running=True)
