@@ -394,6 +394,38 @@ class TestZero(unittest.TestCase):
    self.assertEqual(st['estimated_tokens'],8000)
    self.assertEqual(st['actual_tokens'],500)
    self.assertEqual(st['unverified_reserved_tokens'],7500)
+ def test_groq_independent_budgets_and_legacy_usage(self):
+  import io,json
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   ts=z.time.time()-120
+   c.execute('INSERT INTO zero_groq_calls VALUES(?,?)',(ts,z.GROQ_TOKEN_DAILY))
+   c.execute('INSERT INTO zero_calls VALUES(?)',(ts,))
+  response=b'{"choices":[{"message":{"content":"{}"}}],"usage":{"total_tokens":200}}'
+  env={'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}
+  with patch.dict(os.environ,env),patch.object(z,'provider_transport',side_effect=lambda *a,**k:io.BytesIO(response)) as call:
+   self.assertEqual(z.ask_groq('hello',True,task='routine'),{})
+   self.assertEqual(json.loads(call.call_args.args[0].data)['model'],z.GROQ_MODELS[1])
+   st=self.get()['providers']['groq']
+   by_model={x['model']:x for x in st['models']}
+   self.assertEqual(by_model[z.GROQ_MODEL]['tokens'],z.GROQ_TOKEN_DAILY)
+   self.assertEqual(by_model[z.GROQ_MODELS[1]]['tokens'],200)
+   self.assertEqual(by_model[z.GROQ_MODELS[2]]['tokens'],0)
+   self.assertEqual(self.get()['daily'],2)
+   with self.assertRaises(z.Stop):z.ask_groq('hello',True,task='routine')
+   self.assertEqual(call.call_count,1)
+   with z.db(True) as c:
+    # Age reservations without changing their model attribution.
+    ts=z.time.time()-240
+    c.execute('UPDATE zero_groq_routes SET ts=? WHERE model=?',(ts,z.GROQ_MODELS[1]))
+    c.execute('UPDATE zero_groq_calls SET ts=?,tokens=? WHERE tokens=200',(ts,z.GROQ_TOKEN_DAILY))
+    c.execute('UPDATE zero_calls SET ts=ts-120')
+   self.assertEqual(z.ask_groq('hello',True,task='routine'),{})
+   payload=json.loads(call.call_args.args[0].data)
+   self.assertEqual(payload['model'],z.GROQ_MODELS[2])
+   self.assertEqual(payload['reasoning_effort'],'none')
+   self.assertEqual(payload['response_format'],{'type':'json_object'})
+   self.assertEqual(self.get()['daily'],3)
  def test_missing_usage_keeps_conservative_charge(self):
   import io
   self.post('toggle',running=True)
@@ -570,7 +602,10 @@ class TestZero(unittest.TestCase):
   self.post('ceo',body='PRIVATE OWNER MESSAGE TEST')
   with z.db(True) as c:
    z.setval(c,'cooldown',z.time.time()+1800)
-   c.execute('INSERT INTO zero_groq_calls VALUES(?,?)',(z.time.time()-120,z.GROQ_TOKEN_DAILY))
+   for i,model in enumerate(z.GROQ_MODELS):
+    ts=z.time.time()-120-i
+    c.execute('INSERT INTO zero_groq_calls VALUES(?,?)',(ts,z.GROQ_TOKEN_DAILY))
+    if i:c.execute('INSERT INTO zero_groq_routes VALUES(?,?)',(ts,model))
   result={'model':'example/free-model:free','choices':[{'message':{'content':json.dumps({'summary':'Deferred ordinary work','actions':[]})}}],'usage':{'cost':0,'total_tokens':100}}
   env={'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or','ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}
   with patch.dict(os.environ,env),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(result).encode())) as call:
@@ -681,9 +716,12 @@ class TestZero(unittest.TestCase):
   import io
   self.post('toggle',running=True)
   with z.db(True) as c:
-   for i in range(z.GROQ_DAILY):
-    c.execute('INSERT INTO zero_groq_calls VALUES(?,?)',(z.time.time()-100,1000))
-    c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time()-100,))
+   for j,model in enumerate(z.GROQ_MODELS):
+    for i in range(z.GROQ_DAILY):
+     ts=z.time.time()-100-i-j*100
+     c.execute('INSERT INTO zero_groq_calls VALUES(?,?)',(ts,1000))
+     if j:c.execute('INSERT INTO zero_groq_routes VALUES(?,?)',(ts,model))
+     c.execute('INSERT INTO zero_calls VALUES(?)',(ts,))
   with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',return_value=io.BytesIO(b'{"candidates":[{"content":{"parts":[{"text":"{}"}]}}]}')) as call:
    self.assertEqual(z.ask('test'),{})
    self.assertIn('generativelanguage.googleapis.com',call.call_args.args[0].full_url)
