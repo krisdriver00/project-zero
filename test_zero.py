@@ -418,6 +418,79 @@ class TestZero(unittest.TestCase):
    self.assertEqual(z.web_call('search',{'query':'test'}),{'results':[]})
    self.assertFalse(call.call_args.kwargs['follow_redirects'])
    self.assertEqual(call.call_args.kwargs['headers']['Authorization'],'Bearer mock')
+ def test_openrouter_free_route_and_accounting(self):
+  import io,json
+  self.post('toggle',running=True)
+  result={'model':'example/free-model:free','choices':[{'message':{'content':'{}'}}],'usage':{'cost':0,'total_tokens':100}}
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or','ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(result).encode())) as call:
+   self.assertEqual(z.ask('public brief',task='routine',openrouter_prompt='public brief'),{})
+   req=call.call_args.args[0];payload=json.loads(req.data)
+   self.assertEqual(req.full_url,'https://openrouter.ai/api/v1/chat/completions')
+   self.assertEqual(payload['model'],'openrouter/free')
+   self.assertEqual(payload['provider']['max_price'],{'prompt':0,'completion':0})
+   self.assertTrue(payload['provider']['zdr'])
+   self.assertEqual(payload['provider']['data_collection'],'deny')
+   st=self.get()['providers']
+   self.assertEqual(st['openrouter']['daily'],1)
+   self.assertEqual(st['gemini']['daily'],0)
+   self.assertEqual(st['last'],'OpenRouter')
+   self.assertEqual(st['last_task'],'routine')
+   self.assertEqual(st['reliability'][0]['successes'],1)
+ def test_openrouter_work_prompt_excludes_private_memory_and_owner_inbox(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   c.execute('INSERT INTO zero_memory(role,body) VALUES(?,?)',('CEO','PRIVATE TEST MEMORY'))
+   z.setval(c,'cursor','0')
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or','ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'ask_task',return_value={'summary':'Test','actions':[]}) as call:
+   z.work_step()
+   params=call.call_args.kwargs
+   self.assertTrue(params['eligible'])
+   self.assertNotIn('PRIVATE TEST MEMORY',params['openrouter_prompt'])
+   self.post('ceo',body='PRIVATE OWNER MESSAGE')
+   call.return_value={'summary':'Answered','actions':[],'owner_reply':'Understood.'}
+   z.work_step()
+   self.assertFalse(call.call_args.kwargs['eligible'])
+   self.assertIsNone(call.call_args.kwargs['openrouter_prompt'])
+ def test_openrouter_cost_mismatch_blocks_provider(self):
+  import io,json
+  self.post('toggle',running=True)
+  result={'model':'example/free-model:free','choices':[{'message':{'content':'{}'}}],'usage':{'cost':0.01}}
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or'}),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(result).encode())) as call:
+   with self.assertRaises(z.ProviderError): z.ask_openrouter('public',True)
+   self.assertTrue(self.get()['providers']['openrouter']['cost_blocked'])
+   with self.assertRaises(z.Stop): z.ask_openrouter('public',True)
+   self.assertEqual(call.call_count,1)
+ def test_openrouter_refused_for_sensitive_or_unapproved_prompts(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:z.setval(c,'cooldown',z.time.time()+1800)
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or','ZERO_GROQ_FREE':'0'}),patch.object(z,'provider_transport') as call:
+   with self.assertRaises(z.Stop):z.ask('owner conversation',task='owner')
+   with self.assertRaises(z.Stop):z.ask('private email',task='routine',openrouter_prompt='owner@example.com')
+   call.assert_not_called()
+ def test_openrouter_limits_and_opt_in(self):
+  self.post('toggle',running=True)
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'0','OPENROUTER_API_KEY':'mock-or'}):
+   with self.assertRaises(z.Stop):z.reserve_call(provider='openrouter')
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or'}):
+   with z.db(True) as c:
+    for _ in range(z.OPENROUTER_DAILY):
+     c.execute('INSERT INTO zero_openrouter_calls VALUES(?)',(z.time.time()-100,))
+     c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time()-100,))
+   with self.assertRaises(z.Stop):z.reserve_call(provider='openrouter')
+ def test_openrouter_reliability_changes_task_preference(self):
+  for i in range(8):z.provider_outcome('routine','OpenRouter',False)
+  for i in range(8):z.provider_outcome('routine','Groq',True)
+  self.assertEqual(z.provider_order('routine',True)[0],'Groq')
+ def test_openrouter_fallback_when_groq_and_gemini_cool_down(self):
+  import io,json
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   z.setval(c,'cooldown',z.time.time()+1800);z.setval(c,'groq_cooldown',z.time.time()+1800)
+  result={'model':'example/free-model:free','choices':[{'message':{'content':'{}'}}],'usage':{'cost':0}}
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or','ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(result).encode())) as call:
+   self.assertEqual(z.ask('test strategy',task='strategy',openrouter_prompt='public strategy'),{})
+   self.assertEqual(call.call_count,1)
+   self.assertIn('openrouter.ai',call.call_args.args[0].full_url)
  def test_groq_is_primary_and_gemini_backup(self):
   import io,json
   self.post('toggle',running=True)
