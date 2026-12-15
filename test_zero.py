@@ -263,6 +263,75 @@ class TestZero(unittest.TestCase):
    self.assertNotEqual(outcome,z.outcome_snapshot(c,'Sales'))
    self.assertIn('Saved actual shop product #',z.setting(c,'product_feedback:Sales'))
   self.assertEqual(self.get()['products'][0]['revision'],3)
+ def test_ceo_product_delegation_preserves_qa_and_changes_responsibility(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   self.assertTrue(z.perform(c,'CEO',{'kind':'service_offer','title':'Delegated offer','detail':'Actual public copy','body':'Complete usable service description with actual deliverables, times, original examples and steps for the customer to understand.','price_pence':500}))
+  old=self.get()['products'][0];pid=old['id'];qa=self.get()['quality'][0];target=qa['reviewer']
+  assignment={'kind':'assign_product','product_id':pid,'assignee':target,'detail':'Remove internal fees from the public listing and maintain the existing product.'}
+  with z.db(True) as c:
+   self.assertFalse(z.perform(c,'Sales',assignment))
+   self.assertFalse(z.perform(c,'CEO',dict(assignment,assignee='Nonexistent')))
+   self.assertTrue(z.perform(c,'CEO',assignment))
+   self.assertFalse(z.perform(c,'CEO',assignment))
+  current=self.get()['products'][0]
+  self.assertEqual((current['role'],current['content_author'],current['version'],current['revision']),(target,'CEO',old['version'],old['revision']))
+  self.assertIn('Remove internal fees',current['assignment_note'])
+  newqa=self.get()['quality'][0]
+  self.assertEqual(newqa['id'],qa['id'])
+  self.assertNotIn(newqa['reviewer'],(target,'CEO'))
+  with patch.object(z,'ask',return_value={'accept':True,'feedback':'Reviewed complete service'}):
+   self.assertTrue(z.qa_step(newqa['reviewer']))
+  self.assertTrue(self.get()['products'][0]['qa_accepted'])
+  path='product/'+str(pid)
+  self.assertEqual(self.post(path,status='published',version=current['version'],checkout='https://buy.stripe.com/test_link',confirmed=True).status_code,200)
+  # Further assignment does not unpublish or change the version of an accepted listing.
+  other=next(r for r in z.ROLES if r not in (target,'CEO'))
+  with z.db(True) as c:
+   self.assertTrue(z.perform(c,'CEO',dict(assignment,assignee=other)))
+   self.assertFalse(z.perform(c,'CEO',{'kind':'edit_product','product_id':pid,'title':'Changed','detail':'Changed','body':'Changed'}))
+   self.assertFalse(z.perform(c,target,{'kind':'edit_product','product_id':pid,'title':'Changed','detail':'Changed','body':'Changed'}))
+  current=self.get()['products'][0]
+  self.assertEqual((current['status'],current['checkout'],current['version']),('published','https://buy.stripe.com/test_link',old['version']))
+  self.assertTrue(current['qa_accepted'])
+  with z.db(True) as c:
+   self.assertTrue(z.perform(c,other,{'kind':'edit_product','product_id':pid,'title':'Revised offer','detail':'New public copy','body':'A complete original revised customer facing service specification with clear deliverables, time estimates and transparent terms.'}))
+  current=self.get()['products'][0]
+  self.assertEqual((current['role'],current['content_author'],current['status'],current['checkout']),(other,other,'draft',''))
+  self.assertFalse(current['qa_accepted'])
+  self.assertNotEqual(current['version'],old['version'])
+  self.assertNotEqual(self.get()['quality'][0]['reviewer'],other)
+ def test_product_owner_reply_uses_actual_receipt_not_predicted_success(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   z.perform(c,'CEO',{'kind':'service_offer','title':'Offer','detail':'Public copy','body':'A complete useful description with price and clear delivery information for customers of this new editing offer.','price_pence':500})
+  pid=self.get()['products'][0]['id']
+  self.post('ceo',body='Correct the offer')
+  failure={'kind':'edit_product','product_id':pid,'body':'New copy'}
+  with patch.object(z,'ask_task',return_value={'owner_reply':'Successfully updated the offer!','summary':'Successfully updated the offer!','memory':'Successfully updated the offer!','actions':[failure]}):z.work_step()
+  reply=self.get()['ceo_inbox'][0]['response']
+  self.assertIn('Action not completed: edit_product',reply)
+  self.assertIn('title',reply)
+  self.assertNotIn('Successfully updated',reply)
+  self.assertFalse(any('Successfully updated' in x['body'] for x in self.get()['logs']))
+  self.assertFalse(any('Successfully updated' in x['body'] for x in self.get()['memory']))
+  self.assertEqual(self.get()['products'][0]['revision'],0)
+  self.post('ceo',body='Delegate to Marketing')
+  with patch.object(z,'ask_task',return_value={'owner_reply':'Done and published','actions':[{'kind':'assign_product','product_id':pid,'assignee':'Marketing','detail':'Correct the listing copy.'}]}):z.work_step()
+  reply=self.get()['ceo_inbox'][0]['response']
+  self.assertIn('Transferred actual product #',reply)
+  self.assertNotIn('Done and published',reply)
+  self.assertEqual(self.get()['products'][0]['role'],'Marketing')
+  self.assertEqual(self.get()['products'][0]['status'],'draft')
+  # Show the assigned resident their own actual text and exact responsibility.
+  with z.db(True) as c:
+   roles=[r['role'] for r in z.rows(c,'SELECT role FROM agents ORDER BY role')]
+   z.setval(c,'cursor',roles.index('Marketing'))
+   z.setval(c,'qa_last:Marketing','1')
+  with patch.object(z,'ask_task',return_value={'summary':'Inspecting', 'actions':[]}) as call:
+   z.work_step()
+   self.assertIn('Correct the listing copy.',call.call_args.args[0])
+   self.assertIn('A complete useful description',call.call_args.args[0])
  def test_advisory_tool_visits(self):
   with z.db(True) as c:
    self.assertTrue(z.extension_action(c,'CEO',{'kind':'advice','title':'How to price?','detail':'We have no sales'}))
