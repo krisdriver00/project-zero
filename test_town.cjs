@@ -35,3 +35,13 @@ assert.equal(violations,0);
 let m=vm.runInContext("[...people.values()].map(p=>({dest:p.dest,goal:p.goal,x:p.x,y:p.y,arrived:p.arrived}))",sandbox);
 assert(m.every(x=>x.dest==='CEO'));assert(m.every(x=>x.arrived),JSON.stringify(m));assert.equal(new Set(m.map(x=>x.goal.join(','))).size,7);
 console.log('Conversation pairs converge without overlap; all seven meeting slots are distinct; no building footprint intersections.');
+
+// Cottage destinations and indoor state are visual only; no footprint crossing.
+vm.runInContext(`state={...state,motions:[],electorate:[],visits:[],busy:false};frame(135000)`,sandbox);
+for(let i=135050;i<178000;i+=50)vm.runInContext('frame('+i+')',sandbox);
+assert(vm.runInContext("places().filter(x=>x.template==='home').length===7",sandbox));
+assert(vm.runInContext("people.get('CEO').dest==='@home:CEO'&&people.get('CEO').indoor",sandbox));
+assert(vm.runInContext("!people.get('CEO').walking",sandbox));
+vm.runInContext(`state={...state,motions:[{id:2,status:'open',kind:'strategy'}],electorate:state.agents.map(a=>({motion:2,role:a.role}))};frame(178050)`,sandbox);
+assert(vm.runInContext("!people.get('CEO').indoor&&people.get('CEO').dest==='CEO'",sandbox));
+console.log('Residents reach private cottages and leave for a strategy meeting.');

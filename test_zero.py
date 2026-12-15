@@ -294,4 +294,89 @@ class TestZero(unittest.TestCase):
   f=self.get()['files'][0]
   self.assertIn('Actual contents',self.client.get('/api/file/'+str(f['id']),headers=self.h).text)
   self.assertNotIn('A description',self.client.get('/api/file/'+str(f['id']),headers=self.h).text)
+ def test_owner_decisions_persist_in_shared_memory(self):
+  with z.db(True) as c:z.perform(c,'Sales',{'kind':'approval','title':'Specific channel','detail':'Need owner decision'})
+  aid=self.get()['approvals'][0]['id']
+  self.post('approval/'+str(aid),status='approved',reason='Approved only the stated channel')
+  s=self.get();self.assertEqual(s['approvals'][0]['status'],'approved')
+  self.assertIn('Approved only the stated channel',s['memory'][0]['body'])
+  self.assertEqual(s['memory'][0]['role'],'Owner')
+  self.post('approval/'+str(aid),status='pending',reason='Need updated terms')
+  s=self.get();self.assertEqual(s['approvals'][0]['status'],'pending')
+  self.assertEqual(len(s['approval_history']),2)
+  self.assertTrue(any('Approved only the stated channel' in x['body'] for x in s['memory']))
+  self.post('approval/'+str(aid),status='rejected',reason='Not permitted')
+  z.init();s=self.get()
+  self.assertEqual(s['approvals'][0]['status'],'rejected')
+  self.assertEqual(len(s['approval_history']),3)
+  self.assertTrue(any('Not permitted' in x['body'] for x in s['memory']))
+ def test_general_strategy_motion_creates_task_not_hire(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:self.assertTrue(z.propose_strategy(c,'CEO','Focus on inbound sales','Research a permitted channel','strategy'))
+  with patch.object(z,'ask',return_value={'argument':'A sensible low-cost approach'}):
+   for _ in range(7):z.town_step()
+  with patch.object(z,'ask',return_value={'agree':True,'reason':'Useful'}):
+   for _ in range(7):z.town_step()
+  s=self.get();self.assertEqual(len(s['agents']),7);self.assertEqual(s['motions'][0]['status'],'passed')
+  self.assertEqual(s['motions'][0]['kind'],'strategy')
+  self.assertIn('Implement Town Hall',s['tasks'][0]['title'])
+  self.assertEqual(s['balance'],0)
+ def test_order_lifecycle_with_signed_provider_event(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   self.assertTrue(z.extension_action(c,'Sales',{'kind':'service_offer','title':'Editing service','detail':'One short piece of text, with a before and after example.','body':'A complete service specification: review the text, check grammar, preserve meaning, provide the revised document and a concise summary of changes.','price_pence':500}))
+  product=self.get()['products'][0];pid=product['id'];qa=self.get()['quality'][0]
+  self.assertEqual(self.post('product/'+str(pid),status='published',version=product['version']).status_code,409)
+  with patch.object(z,'ask',return_value={'accept':True,'feedback':'Concrete scope and sample'}):z.qa_step(qa['reviewer'])
+  self.assertEqual(self.post('product/'+str(pid),status='published',version=product['version']).status_code,200)
+  self.post('store',enabled=True)
+  form={'product_id':str(pid),'brief':'Please polish this original non-sensitive sentence: we makes tools.', 'consent':'yes'}
+  self.assertEqual(self.client.post('/shop/enquire',data=form).status_code,404)
+  self.assertEqual(self.post('business',enabled=True,seller='Seller',terms='',confirmed=True).status_code,400)
+  self.assertEqual(self.post('business',enabled=True,seller='Seller contact details',terms='Scope, delivery and refund terms',confirmed=True).status_code,200)
+  response=self.client.post('/shop/enquire',data=form);self.assertEqual(response.status_code,200,response.text)
+  link=z.re.search(r'href="(/order/[A-Za-z0-9_-]{43})"',response.text).group(1)
+  self.assertEqual(self.client.get(link).status_code,200)
+  self.assertEqual(self.client.get(link+'/download').status_code,404)
+  o=self.get()['orders'][0];oid=o['id'];ref=o['reference']
+  self.assertEqual(o['status'],'enquiry');self.assertEqual(self.get()['balance'],0)
+  quote={'action':'quote','payment_url':'https://buy.stripe.com/mockLive','payment_link':'plink_mock','confirmed':True}
+  self.assertEqual(self.post('order/'+str(oid),**quote).status_code,400)
+  settings={'STRIPE_RECONCILE':'1','STRIPE_READ_KEY':'rk_live_mock','STRIPE_START_EPOCH':'1','STRIPE_ORDER_WEBHOOK':'1','STRIPE_WEBHOOK_SECRET':'whsec_mock'}
+  with patch.dict(os.environ,settings):
+   self.assertEqual(self.post('order/'+str(oid),**quote).status_code,200)
+   self.assertIn('client_reference_id='+ref,self.client.get(link).text)
+   self.assertNotIn(link.split('/')[-1],self.client.get(link).text.split('client_reference_id=')[-1])
+   event={'id':'evt_mock','livemode':True,'type':'checkout.session.completed','data':{'object':{'client_reference_id':ref,'id':'cs_live_mock','payment_intent':'pi_mock','payment_status':'paid','mode':'payment','livemode':True,'currency':'gbp','amount_total':500,'payment_link':'plink_mock'}}}
+   def deliver(e):
+    raw=z.json.dumps(e).encode();t=str(int(z.time.time()));sig=z.hmac.new(b'whsec_mock',t.encode()+b'.'+raw,z.hashlib.sha256).hexdigest()
+    return self.client.post('/stripe/order-webhook',content=raw,headers={'Stripe-Signature':'t='+t+',v1='+sig})
+   self.assertEqual(self.client.post('/stripe/order-webhook',content=b'{}').status_code,400)
+   bad=z.json.loads(z.json.dumps(event));bad['id']='evt_wrong_amount';bad['data']['object']['amount_total']=200
+   self.assertEqual(deliver(bad).status_code,200);self.assertEqual(self.get()['orders'][0]['status'],'awaiting payment')
+   self.assertEqual(deliver(event).status_code,200);self.assertEqual(deliver(event).status_code,200)
+   self.assertEqual(self.get()['orders'][0]['status'],'paid');self.assertEqual(self.get()['balance'],0)
+   self.assertEqual(len(self.get()['tasks']),1)
+   with z.db(True) as c:
+    self.assertFalse(z.order_fulfill(c,'CEO',{'order_id':oid,'body':'not authorized role'}))
+    self.assertTrue(z.order_fulfill(c,'Development',{'order_id':oid,'body':'Before: we makes tools. After: We make tools. Correction: subject-verb agreement. Retained the original meaning.'}))
+   q=next(x for x in self.get()['quality'] if x['kind']=='order')
+   self.assertEqual(self.post('order/'+str(oid),action='release',confirmed=True).status_code,409)
+   with patch.object(z,'ask',return_value={'accept':True,'feedback':'Original text corrected and explained'}):z.qa_step(q['reviewer'])
+   self.assertEqual(self.get()['orders'][0]['status'],'ready')
+   self.assertEqual(self.post('order/'+str(oid),action='release',confirmed=True).status_code,200)
+   self.assertIn('We make tools',self.client.get(link+'/download').text)
+   refund={'id':'evt_refund','livemode':True,'type':'charge.refunded','data':{'object':{'payment_intent':'pi_mock'}}}
+   self.assertEqual(deliver(refund).status_code,200)
+   self.assertEqual(self.get()['orders'][0]['status'],'payment issue')
+   self.assertEqual(self.client.get(link+'/download').status_code,404)
+  self.assertEqual(self.get()['balance'],0)
+ def test_order_signature_and_public_guards(self):
+  self.assertEqual(self.client.get('/api/state').status_code,401)
+  self.assertEqual(self.client.get('/order/'+'x'*43).status_code,404)
+  raw=b'{"id":"evt_test"}';t='1000'
+  sig=z.hmac.new(b'whsec_mock',t.encode()+b'.'+raw,z.hashlib.sha256).hexdigest()
+  self.assertIsNotNone(z.read_stripe_event(raw,'t='+t+',v1='+sig,'whsec_mock',now=1000))
+  self.assertIsNone(z.read_stripe_event(raw,'t='+t+',v1='+sig,'whsec_mock',now=2000))
+  self.assertIsNone(z.read_stripe_event(raw+b' ','t='+t+',v1='+sig,'whsec_mock',now=1000))
 if __name__=='__main__': unittest.main(verbosity=2)
