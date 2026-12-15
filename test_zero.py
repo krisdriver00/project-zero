@@ -418,6 +418,43 @@ class TestZero(unittest.TestCase):
    self.assertEqual(z.web_call('search',{'query':'test'}),{'results':[]})
    self.assertFalse(call.call_args.kwargs['follow_redirects'])
    self.assertEqual(call.call_args.kwargs['headers']['Authorization'],'Bearer mock')
+ def test_owner_provider_probe_isolated_and_free(self):
+  import io,json
+  self.post('toggle',running=True)
+  self.post('ceo',body='PRIVATE OWNER MESSAGE')
+  answer={'model':'example/free-model:free','choices':[{'message':{'content':'{"status":"working"}'}}],'usage':{'cost':0,'total_tokens':25}}
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or'}),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(answer).encode())) as call:
+   self.assertEqual(self.client.post('/api/provider-test',json={'provider':'OpenRouter'}).status_code,401)
+   self.post('auto',enabled=True)
+   self.assertEqual(self.post('provider-test',provider='OpenRouter').status_code,400)
+   call.assert_not_called()
+   self.post('auto',enabled=False)
+   r=self.post('provider-test',provider='OpenRouter')
+   self.assertEqual(r.status_code,200)
+   self.assertIn('Connection successful',r.json()['result'])
+   req=call.call_args.args[0]
+   self.assertNotIn('PRIVATE OWNER MESSAGE',req.data.decode())
+   self.assertEqual(json.loads(req.data)['provider']['max_price'],{'prompt':0,'completion':0})
+   s=self.get()
+   self.assertEqual(s['ceo_inbox'][0]['status'],'pending')
+   self.assertEqual(s['providers']['openrouter']['daily'],1)
+   self.assertEqual(s['providers']['last'],'')
+   self.assertIn('Connection successful',s['providers']['diagnostics']['OpenRouter']['last_test'])
+   self.assertIn('Test not sent',self.post('provider-test',provider='OpenRouter').json()['result'])
+   self.assertEqual(call.call_count,1)
+ def test_provider_probe_reports_rate_limit_without_raw_secrets(self):
+  import io,json
+  self.post('toggle',running=True)
+  err=z.urllib.error.HTTPError('https://openrouter.ai/api/v1/chat/completions',429,'limit',{'Retry-After':'700'},io.BytesIO(json.dumps({'error':{'message':'Provider returned error','metadata':{'raw':'Upstream temporarily rate-limited; private token example-secret-value'}}}).encode()))
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or'}),patch.object(z,'provider_transport',side_effect=err) as call:
+   r=self.post('provider-test',provider='OpenRouter')
+   self.assertIn('upstream model provider',r.json()['result'])
+   self.assertIn('700s',r.json()['result'])
+   s=self.get()
+   self.assertNotIn('example-secret-value',json.dumps(s))
+   self.assertGreaterEqual(s['providers']['openrouter']['cooldown'],699)
+   self.assertIn('Test not sent',self.post('provider-test',provider='OpenRouter').json()['result'])
+   self.assertEqual(call.call_count,1)
  def test_openrouter_free_route_and_accounting(self):
   import io,json
   self.post('toggle',running=True)

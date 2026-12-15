@@ -1,4 +1,4 @@
-"""Project Zero v1.1.1. Existing database tables are migrated additively."""
+"""Project Zero v1.1.2. Existing database tables are migrated additively."""
 import os, json, time, threading, hmac, base64, re, sqlite3, urllib.request, urllib.parse, html, csv, io, secrets, hashlib
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -280,17 +280,31 @@ def provider_diagnostic(e):
         if code in ('invalid_api_key','invalid_api_key_error'): return 'Invalid API key'
         if code in ('blocked_api_access','organization_restricted'): return 'Account API access restricted'
         if e.code==403 and ('model' in str(err.get('message','')).lower() and 'blocked' in str(err.get('message','')).lower()): return 'Model blocked by account permissions'
+        if e.code==429:
+            meta=err.get('metadata',{})
+            if not isinstance(meta,dict):meta={}
+            detail=(str(err.get('message',''))+' '+str(meta.get('raw',''))+' '+str(meta.get('reason',''))).lower()
+            if any(x in detail for x in ('free-models-per-day','free models per day','daily limit','daily quota','requests per day','daily request limit')):return 'Provider reports a daily request limit'
+            if any(x in detail for x in ('free-models-per-min','requests per minute','per-minute','tokens per minute','per minute','tpm','rpm')):return 'Provider reports a per-minute request or token limit'
+            if any(x in detail for x in ('upstream','provider returned error','provider rate limit')) or meta.get('provider_name'):return 'Rate limit reported by an upstream model provider'
+            if any(x in detail for x in ('rate limit','rate-limit','too many requests','quota','resource_exhausted')):return 'Rate limit or quota reported; exact scope not supplied'
+        if e.code==503:return 'Service unavailable; upstream capacity or outage is possible'
+        if e.code==402:return 'Account or key credit limit reported'
+
     except (ValueError,TypeError,AttributeError,OSError): pass
     return ''
-def provider_request(provider,req,structured,reservation=None):
+def provider_request(provider,req,structured,reservation=None,probe=False):
     try:
         with provider_transport(req,timeout=45) as r: result=json.load(r)
     except urllib.error.HTTPError as e:
         try: retry_after=max(0,int(e.headers.get('Retry-After','0'))) if e.headers else 0
         except (ValueError,TypeError): retry_after=0
-        diagnostic=provider_diagnostic(e)
-        if diagnostic:
-            with db(True) as c: log(c,'System',provider+' diagnostic: '+diagnostic)
+        diagnostic=provider_diagnostic(e) or ('Rate limit returned; no specific cause supplied' if e.code==429 else 'No recognised error detail supplied')
+        with db(True) as c:
+            detail=provider+' HTTP '+str(e.code)+' — '+diagnostic
+            if retry_after:detail+='; provider Retry-After: '+str(retry_after)+'s'
+            setval(c,'provider_diagnostic:'+provider,detail)
+            log(c,'System',detail)
         raise provider_failure(provider,e.code,retry_after) from None
     except (urllib.error.URLError,TimeoutError,OSError):
         raise provider_failure(provider,'network failure') from None
@@ -334,12 +348,12 @@ def provider_request(provider,req,structured,reservation=None):
         model=result.get('model',GROQ_MODEL if provider=='Groq' else os.getenv('AI_MODEL','')) if isinstance(result,dict) else ''
         setval(c,'last_model:'+provider,model if isinstance(model,str) and re.fullmatch(r'[A-Za-z0-9._:/-]{1,160}',model) else '')
 
-        if last!=provider:
+        if not probe and last!=provider:
             log(c,'System','AI provider now '+provider+' (successful response).')
             setval(c,'last_provider',provider)
     return value
 
-def ask_gemini(prompt,structured):
+def ask_gemini(prompt,structured,probe=False):
     key=os.environ['AI_KEY'].strip(); model=os.environ['AI_MODEL'].strip().removeprefix('models/')
     if not re.fullmatch(r'[A-Za-z0-9._-]+',model): raise ValueError('Invalid model ID')
     reserve_call()
@@ -347,9 +361,9 @@ def ask_gemini(prompt,structured):
     if structured: payload['generationConfig']['responseMimeType']='application/json'
     url='https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent'
     req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers={'x-goog-api-key':key,'Content-Type':'application/json'})
-    return provider_request('Gemini',req,structured)
+    return provider_request('Gemini',req,structured,probe=probe)
 
-def ask_groq(prompt,structured):
+def ask_groq(prompt,structured,probe=False):
     # Conservative estimate, not the provider tokenizer. Never truncate instructions or artifacts.
     input_est=(len(prompt.encode('utf-8'))+2)//3+150
     output=min(2048,GROQ_TOKEN_MINUTE-input_est)
@@ -360,7 +374,7 @@ def ask_groq(prompt,structured):
     if structured: payload['response_format']={'type':'json_object'}
     req=urllib.request.Request('https://api.groq.com/openai/v1/chat/completions',
         data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+os.environ['GROQ_API_KEY'].strip(),'Content-Type':'application/json'})
-    return provider_request('Groq',req,structured,reservation)
+    return provider_request('Groq',req,structured,reservation,probe=probe)
 
 def ask_legacy(prompt,structured=True,fallback_prompt=None):
     if not groq_enabled():
@@ -385,7 +399,7 @@ def ask_legacy(prompt,structured=True,fallback_prompt=None):
             raise Stop(str(primary_error)+'; Gemini backup cooling down') from None
         raise
 
-def ask_openrouter(prompt,structured):
+def ask_openrouter(prompt,structured,probe=False):
     # Additional provider only gets bounded, eligible business context.
     if len(prompt.encode('utf-8'))>22000: raise Stop('OpenRouter safe prompt budget exceeded')
     reserve_call(provider='openrouter')
@@ -396,7 +410,7 @@ def ask_openrouter(prompt,structured):
     if structured: payload['response_format']={'type':'json_object'}
     req=urllib.request.Request('https://openrouter.ai/api/v1/chat/completions',
         data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+os.environ['OPENROUTER_API_KEY'].strip(),'Content-Type':'application/json'})
-    return provider_request('OpenRouter',req,structured)
+    return provider_request('OpenRouter',req,structured,probe=probe)
 
 def openrouter_safe_prompt(prompt):
     # Deny obvious sensitive material as a second check, not a complete PII detector.
@@ -473,6 +487,7 @@ def provider_status(c):
             'groq':{'enabled':enabled,'cooldown':groq,'daily':gd,'limit':GROQ_DAILY,'estimated_tokens':gt,'actual_tokens':actual,'unverified_reserved_tokens':max(0,gt-actual),'token_limit':GROQ_TOKEN_DAILY,'model':GROQ_MODEL},
             'openrouter':{'enabled':router_enabled,'daily':od,'limit':OPENROUTER_DAILY,'cooldown':router_wait,'cost_blocked':router_block,'model':setting(c,'last_model:OpenRouter',OPENROUTER_MODEL)},
             'routing':'Task-based' if router_enabled else 'Groq/Gemini','reliability':recent,
+            'diagnostics':{p:{'last_error':setting(c,'provider_diagnostic:'+p,''),'last_test':setting(c,'provider_probe:'+p,'')} for p in ('Gemini','Groq','OpenRouter')},
             'primary':'Groq' if enabled else 'Gemini','last':setting(c,'last_provider',''),'last_task':setting(c,'last_route_task',''),
             'effective_cooldown':0 if backup_ready or router_ready or gemini_ready or (enabled and not groq and gm) or (router_enabled and not router_wait and om) else min(remaining_wait,default=0)}
 
@@ -1634,6 +1649,40 @@ def toggle(data:dict):
 def auto(data:dict):
     with db(True) as c: setval(c,'auto','1' if data.get('enabled') is True else '0')
     return {'ok':True}
+@app.post('/api/provider-test')
+def provider_test(data:dict):
+    provider=data.get('provider')
+    funcs={'Gemini':ask_gemini,'Groq':ask_groq,'OpenRouter':ask_openrouter}
+    if not isinstance(provider,str) or provider not in funcs:raise HTTPException(400,'Unknown provider')
+    if not LOCK.acquire(False):raise HTTPException(409,'Another AI operation is running')
+    guard=None
+    try:
+        if not TEST_DB:
+            import psycopg
+            guard=psycopg.connect(os.environ['DATABASE_URL'],sslmode='require',autocommit=True,connect_timeout=10)
+            if not guard.execute('SELECT pg_try_advisory_lock(724014)').fetchone()[0]:raise HTTPException(409,'Another AI operation is running')
+        with db() as c:
+            if not active(c):raise HTTPException(400,'Enable the company before testing')
+            if setting(c,'auto')=='1':raise HTTPException(400,'Turn Auto off before testing')
+            if provider=='Gemini' and not (os.getenv('AI_KEY','').strip() and os.getenv('AI_MODEL','').strip()):raise HTTPException(400,'Gemini is not configured')
+        # No company context, no external actions, no fallback; normal provider and budget guards apply.
+        try:
+            answer=funcs[provider]('Connection test only. Return exactly this JSON object: {"status":"working"}.',True,probe=True)
+            result='Connection successful; structured reply received' if answer.get('status')=='working' else 'Connection reached the model, but the expected test reply was not returned'
+        except Stop as e:result='Test not sent: '+str(e)
+        except ProviderError as e:
+            with db() as c:diagnostic=setting(c,'provider_diagnostic:'+provider,'')
+            result='Test failed: '+str(e)
+            if diagnostic.startswith(str(e)+' —'):result+='; '+diagnostic
+        except Exception as e:result='Test failed: '+type(e).__name__
+        with db(True) as c:
+            setval(c,'provider_probe:'+provider,result)
+            log(c,'System',provider+' connection test: '+result)
+        return {'ok':True,'result':result}
+    finally:
+        if guard is not None:guard.close()
+        LOCK.release()
+
 @app.post('/api/cycle')
 def cycle():
     if not os.getenv('AI_KEY') or not os.getenv('AI_MODEL'): raise HTTPException(400,'AI not configured')
