@@ -79,6 +79,40 @@ class TestZero(unittest.TestCase):
    z.perform(c,'CEO',{'kind':'account_request','title':'Stripe','detail':'Dedicated payments account'})
    z.perform(c,'CEO',{'kind':'spend_request','title':'Domain','detail':'Cost','price_pence':100})
   self.assertEqual(len(self.get()['approvals']),1)
+ def test_division_vote_and_product_privacy(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   self.assertTrue(z.propose_division(c,'CEO','Digital Shop','Sell useful templates','shop'))
+   self.assertFalse(z.extension_action(c,'Sales',{'kind':'product','title':'Blocked','detail':'x','body':'private','price_pence':500,'division_id':1}))
+  with patch.object(z,'ask',return_value={'argument':'Useful'}):
+   for _ in range(7): z.town_step()
+  with patch.object(z,'ask',return_value={'agree':True,'reason':'Free and useful'}):
+   for _ in range(7): z.town_step()
+  s=self.get(); self.assertEqual(len(s['agents']),7); self.assertEqual(s['motions'][0]['kind'],'division');did=s['divisions'][0]['id']
+  with z.db(True) as c:
+   self.assertTrue(z.extension_action(c,'Sales',{'kind':'product','title':'<script>alert(1)</script>','detail':'Original public copy','body':'secret paid file','price_pence':500,'division_id':did}))
+  p=self.get()['products'][0];pid=p['id'];self.assertEqual(self.client.get('/api/product/'+str(pid)+'/download').status_code,401)
+  self.post('store',enabled=True);self.assertNotIn('Original public copy',self.client.get('/shop').text)
+  self.assertEqual(self.post('product/'+str(pid),status='published',version='bad').status_code,409)
+  self.assertEqual(self.post('product/'+str(pid),status='published',version=p['version'],checkout='https://evil.example').status_code,400)
+  self.assertEqual(self.post('product/'+str(pid),status='published',version=p['version']).status_code,200)
+  page=self.client.get('/shop').text;self.assertIn('Original public copy',page);self.assertNotIn('<script>alert',page);self.assertNotIn('secret paid file',page)
+  with z.db(True) as c:z.extension_action(c,'Sales',{'kind':'reprice','product_id':pid,'price_pence':600})
+  self.assertNotIn('Original public copy',self.client.get('/shop').text)
+ def test_advisory_tool_visits(self):
+  with z.db(True) as c:
+   self.assertTrue(z.extension_action(c,'CEO',{'kind':'advice','title':'How to price?','detail':'We have no sales'}))
+   self.assertFalse(z.extension_action(c,'CEO',{'kind':'tool','title':'Shell','detail':'run code','operation':'shell'}))
+   self.assertTrue(z.extension_action(c,'CEO',{'kind':'tool','title':'Counter','detail':'Count words','operation':'word_count'}))
+   z.perform(c,'CEO',{'kind':'file','title':'input.txt','detail':'one two three'})
+  s=self.get();aid=s['advice'][0]['id'];self.assertEqual(self.client.post('/api/advice/'+str(aid),json={'response':'fake'}).status_code,401)
+  self.assertEqual(self.post('advice/'+str(aid),response='Try testing demand').status_code,200)
+  self.assertEqual(self.get()['advice'][0]['status'],'answered')
+  with z.db(True) as c:
+   self.assertTrue(z.extension_action(c,'CEO',{'kind':'use_tool','tool_id':s['tools'][0]['id'],'file_id':s['files'][0]['id']}))
+   self.assertTrue(z.extension_action(c,'CEO',{'kind':'message','assignee':'Sales','detail':'Please research customers'}))
+  s=self.get();self.assertEqual(s['visits'][0]['destination'],'Sales')
+  self.assertIn('"words": 3',self.client.get('/api/file/'+str(s['files'][0]['id']),headers=self.h).text)
  def test_preserve_old_rows(self):
   with z.db(True) as c:
    c.execute("INSERT INTO ledger(amount,note) VALUES(25,'old')")
