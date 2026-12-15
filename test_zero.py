@@ -13,6 +13,8 @@ class TestZero(unittest.TestCase):
   if os.path.exists(z.TEST_DB): os.remove(z.TEST_DB)
   self.client=TestClient(z.app);self.client.__enter__()
   self.h={'Authorization':'Basic YWRtaW46dGVzdC1vbmx5','X-Zero':'1'}
+  # Legacy contract tests exercise the previous scheduler explicitly; focused tests enable the new mode.
+  with z.db(True) as c:z.setval(c,'focus_mode','0')
  def tearDown(self): self.client.__exit__(None,None,None)
  def get(self): return self.client.get('/api/state',headers=self.h).json()
  def post(self,path,**data): return self.client.post('/api/'+path,json=data,headers=self.h)
@@ -332,6 +334,98 @@ class TestZero(unittest.TestCase):
    z.work_step()
    self.assertIn('Correct the listing copy.',call.call_args.args[0])
    self.assertIn('A complete useful description',call.call_args.args[0])
+ def test_focus_idle_scheduler_does_not_use_ai_or_historical_qa(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   z.perform(c,'CEO',{'kind':'task','assignee':'Marketing','title':'Old task','detail':'Old planning work'})
+   fid=z.save_file(c,'Sales','old.txt','Historical readiness report with sufficient old content and no direct commercial action.')
+   self.assertTrue(z.one(c,"SELECT COUNT(*) FROM zero_qa WHERE artifact_id=? AND kind='file'",(fid,)))
+   z.setval(c,'focus_mode','1');z.setval(c,'focus_ceo_seen','')
+   self.assertEqual(z.select_ready(c),z.ROLES.index('CEO') if z.ROLES==sorted(z.ROLES) else [r['role'] for r in z.rows(c,'SELECT role FROM agents ORDER BY role')].index('CEO'))
+  with patch.object(z,'ask_task',return_value={'summary':'No viable next step yet','wait':True,'actions':[]}) as call:
+   z.tick()
+   self.assertEqual(call.call_count,1)
+   for _ in range(4):z.tick()
+   self.assertEqual(call.call_count,1)
+  f=self.get()['focus'];self.assertEqual(f['parked_tasks'],1);self.assertEqual(f['parked_reviews'],1)
+  self.assertEqual(f['active_tasks'],[])
+ def test_focus_assignments_are_bounded_and_internal_files_do_not_create_qa(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   z.setval(c,'focus_mode','1')
+   self.assertFalse(z.perform(c,'Marketing',{'kind':'task','assignee':'Sales','title':'Unauthorized','detail':'Do something'}))
+   self.assertTrue(z.perform(c,'CEO',{'kind':'task','assignee':'Marketing','title':'Prepare original useful customer checklist','detail':'Create the actual checklist'}))
+   self.assertFalse(z.perform(c,'CEO',{'kind':'task','assignee':'Marketing','title':'Duplicate role workload','detail':'Another task'}))
+   for target in ('Sales','Research'):
+    self.assertTrue(z.perform(c,'CEO',{'kind':'task','assignee':target,'title':'Distinct task '+target,'detail':'Concrete commercial work'}))
+   self.assertFalse(z.perform(c,'CEO',{'kind':'task','assignee':'Finance','title':'Fourth task','detail':'Exceeds cap'}))
+   t=z.focus_tasks(c,'Marketing')[0]['id']
+   self.assertFalse(z.perform(c,'Operations',{'kind':'file','title':'Unassigned.txt','body':'Do not generate unsolicited documents.'}))
+   self.assertTrue(z.perform(c,'Marketing',{'kind':'file','title':'Checklist.txt','body':'Read the text aloud. Check every subject and verb agreement. Correct spelling. Revise awkward phrases. Verify punctuation and formatting.'}))
+   fid=z.one(c,"SELECT id FROM zero_files WHERE role='Marketing'")
+   self.assertEqual(z.one(c,"SELECT COUNT(*) FROM zero_qa WHERE kind='file' AND artifact_id=?",(fid,)),0)
+   self.assertTrue(z.perform(c,'Marketing',{'kind':'complete','task_id':t,'file_id':fid}))
+   self.assertFalse(z.focus_worker_ready(c,'Marketing'))
+   self.assertTrue(z.perform(c,'Marketing',{'kind':'guide','file_id':fid,'title':'Proofreading checklist'}))
+  g=self.get()['guides'][0];self.assertEqual(g['status'],'awaiting QA')
+  self.assertEqual(self.post('guide/'+str(g['id']),status='published',confirmed=True,version=g['version']).status_code,409)
+  q=next(q for q in self.get()['quality'] if q['artifact_id']==fid and q['kind']=='file')
+  with patch.object(z,'ask_task',return_value={'accept':True,'feedback':'Actual checklist reviewed.'}):self.assertTrue(z.qa_step(q['reviewer']))
+  self.assertEqual(self.get()['guides'][0]['status'],'review')
+  self.assertEqual(self.post('guide/'+str(g['id']),status='published',confirmed=True,version=g['version']).status_code,200)
+ def test_focus_active_product_correction_precedes_old_qa(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   z.setval(c,'focus_mode','1')
+   self.assertTrue(z.perform(c,'CEO',{'kind':'service_offer','title':'Original product','detail':'Public copy','body':'A complete customer-facing service description with the scope and turnaround information for a genuine original editing offer.','price_pence':500}))
+   pid=z.one(c,'SELECT id FROM zero_products')
+   q=z.rows(c,"SELECT * FROM zero_qa WHERE kind='product'")[0]
+   self.assertTrue(z.perform(c,'CEO',{'kind':'assign_product','product_id':pid,'assignee':'Development','detail':'Correct customer-facing copy; remove internal fees.'}))
+   self.assertTrue(z.focus_worker_ready(c,'Development'))
+   self.assertFalse(z.focus_review_allowed(c,q))
+   self.assertTrue(z.perform(c,'Development',{'kind':'edit_product','product_id':pid,'title':'Revised offer','detail':'Corrected copy','body':'A useful specific description with actual scope, transparent delivery details and original examples for a customer to understand.'}))
+   self.assertFalse(z.focus_worker_ready(c,'Development'))
+  p=self.get()['products'][0];self.assertFalse(p['qa_accepted'])
+  self.assertEqual(self.post('product/'+str(pid),status='published',version=p['version']).status_code,409)
+  q=next(q for q in self.get()['quality'] if q['kind']=='product' and q['status']=='pending')
+  with patch.object(z,'ask_task',return_value={'accept':True,'feedback':'Reviewed actual content.'}):self.assertTrue(z.qa_step(q['reviewer']))
+  self.assertEqual(self.post('product/'+str(pid),status='published',version=p['version']).status_code,200)
+ def test_focus_scheduler_runs_ceo_delegate_worker_then_sleeps(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:z.setval(c,'focus_mode','1')
+  assign={'summary':'Delegate','actions':[{'kind':'task','assignee':'Marketing','title':'Proofreading sample','detail':'Produce the actual original checklist used by buyers.'}]}
+  with patch.object(z,'ask_task',return_value=assign) as call:
+   z.tick()
+   self.assertEqual(call.call_count,1)
+  task=self.get()['focus']['active_tasks'][0]
+  self.assertEqual(task['role'],'Marketing')
+  with patch.object(z,'ask_task',return_value={'summary':'Make checklist','actions':[{'kind':'file','title':'Proofreading sample.txt','body':'Read the text aloud. Check subject and verb agreement. Correct repeated spelling errors. Revise awkward phrases. Verify punctuation.'}]}) as call:
+   z.tick()
+   self.assertIn('You are Marketing',call.call_args.args[0])
+  fid=self.get()['files'][0]['id']
+  with patch.object(z,'ask_task',return_value={'summary':'Submit the usable checklist','actions':[{'kind':'complete','task_id':task['id'],'evidence_kind':'file','evidence_id':fid}]}) as call:
+   z.tick()
+   self.assertIn('You are Marketing',call.call_args.args[0])
+  self.assertEqual(self.get()['focus']['active_tasks'],[])
+  with patch.object(z,'ask_task',return_value={'summary':'Awaiting commercial decision','wait':True,'actions':[]}) as call:
+   z.tick()
+   self.assertIn('You are CEO',call.call_args.args[0])
+   z.tick();z.tick()
+   self.assertEqual(call.call_count,1)
+ def test_focus_failed_assignment_stops_and_ceo_is_notified_by_state_change(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   z.setval(c,'focus_mode','1')
+   z.perform(c,'CEO',{'kind':'task','assignee':'Sales','title':'Find channel','detail':'Find actual zero-cost route, not a report.'})
+   z.setval(c,'focus_ceo_seen',z.focus_ceo_signature(c))
+   for i in range(3):z.focus_record_turn(c,'Sales',False,['invalid'])
+   self.assertTrue(z.focus_blocked(c,'Sales'))
+   self.assertFalse(z.focus_worker_ready(c,'Sales'))
+   self.assertTrue(z.work_ready(c,'CEO'))
+   z.focus_record_turn(c,'CEO',True,[])
+   self.assertIsNone(z.select_ready(c))
+   self.assertTrue(z.perform(c,'CEO',{'kind':'park_task','task_id':z.focus_tasks(c,'Sales')[0]['id']}))
+   self.assertEqual(z.focus_tasks(c,'Sales'),[])
  def test_advisory_tool_visits(self):
   with z.db(True) as c:
    self.assertTrue(z.extension_action(c,'CEO',{'kind':'advice','title':'How to price?','detail':'We have no sales'}))
