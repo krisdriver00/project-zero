@@ -1,4 +1,4 @@
-"""Project Zero v1.1. Existing database tables are migrated additively."""
+"""Project Zero v1.1.1. Existing database tables are migrated additively."""
 import os, json, time, threading, hmac, base64, re, sqlite3, urllib.request, urllib.parse, html, csv, io, secrets, hashlib
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -1250,11 +1250,11 @@ def wake_signature(c,role):
           verified_sources(c)]
     return hashlib.sha256(json.dumps(data,default=str,sort_keys=True).encode()).hexdigest()
 
-def work_ready(c,role,now=None):
+def work_ready(c,role,now=None,defer_private=False):
     now=time.time() if now is None else now
-    if role=='CEO' and one(c,"SELECT COUNT(*) FROM zero_ceo_inbox WHERE status='pending'"):return True
+    if not defer_private and role=='CEO' and one(c,"SELECT COUNT(*) FROM zero_ceo_inbox WHERE status='pending'"):return True
     if role in ('Development','Operations') and one(c,"SELECT COUNT(*) FROM zero_orders WHERE status='paid'"):return True
-    if one(c,"SELECT COUNT(*) FROM zero_qa WHERE reviewer=? AND status='pending'",(role,)):return True
+    if not defer_private and one(c,"SELECT COUNT(*) FROM zero_qa WHERE reviewer=? AND status='pending'",(role,)):return True
     wait=rows(c,'SELECT * FROM zero_role_wait WHERE role=?',(role,))
     return not wait or now>=wait[0]['until_ts'] or wait[0]['signature']!=wake_signature(c,role)
 
@@ -1269,26 +1269,28 @@ def outcome_wait(c,role,progress,explicit_wait=False):
         why='No commercial state change; waiting for a new task, decision, connector, order or timed retry.'
         c.execute('INSERT INTO zero_role_wait VALUES(?,?,?,?) ON CONFLICT(role) DO UPDATE SET until_ts=excluded.until_ts,signature=excluded.signature,reason=excluded.reason',(role,time.time()+seconds,wake_signature(c,role),why))
 
-def select_ready(c):
+def select_ready(c,defer_private=False):
     roles=[r['role'] for r in rows(c,'SELECT role FROM agents ORDER BY role')]
     start=int(setting(c,'cursor','0'))%len(roles)
     # Existing owner inbox/paid-order priority remains in work_step.
     for i in range(len(roles)):
         j=(start+i)%len(roles)
-        if work_ready(c,roles[j]):return j
+        if defer_private and roles[j]=='CEO' and one(c,"SELECT COUNT(*) FROM zero_ceo_inbox WHERE status='pending'"):continue
+        if work_ready(c,roles[j],defer_private=defer_private):return j
     return None
 
-def work_step():
+def work_step(defer_private=False):
     with db(True) as c:
         roles=[x['role'] for x in rows(c,'SELECT role FROM agents ORDER BY role')]
         i=int(setting(c,'cursor','0'))%len(roles); role=roles[i]
-        inbox=rows(c,"SELECT * FROM zero_ceo_inbox WHERE status='pending' ORDER BY id LIMIT 1")
+        inbox=[] if defer_private else rows(c,"SELECT * FROM zero_ceo_inbox WHERE status='pending' ORDER BY id LIMIT 1")
+        if defer_private and one(c,"SELECT COUNT(*) FROM zero_orders"):raise Stop("Private work waiting for eligible provider")
         priority=bool(inbox and role!='CEO')
         if inbox:role='CEO'
         urgent=not inbox and role!='Development' and bool(one(c,"SELECT COUNT(*) FROM zero_orders WHERE status='paid'")) and time.time()-float(setting(c,'last_order_priority','0'))>=180
         if urgent:
             role='Development';priority=True;setval(c,'last_order_priority',time.time())
-        review_due=not inbox and not urgent and (setting(c,'qa_last:'+role,'0')!='1' or bool(one(c,'SELECT COUNT(*) FROM zero_role_wait WHERE role=? AND until_ts>?',(role,time.time())))) and bool(one(c,"SELECT COUNT(*) FROM zero_qa WHERE reviewer=? AND status='pending'",(role,)))
+        review_due=not defer_private and not inbox and not urgent and (setting(c,'qa_last:'+role,'0')!='1' or bool(one(c,'SELECT COUNT(*) FROM zero_role_wait WHERE role=? AND until_ts>?',(role,time.time())))) and bool(one(c,"SELECT COUNT(*) FROM zero_qa WHERE reviewer=? AND status='pending'",(role,)))
         ensure_objective(c,role)
         activity(c,role,'working','Preparing next deliverable')
         management=next(x for x in objective_view(c) if x['role']==role)
@@ -1395,6 +1397,7 @@ def work_step():
                 if conflict:reply='My draft response contradicted a checked fact and was not accepted. '+conflict+' I must reassess before confirming readiness.'
                 c.execute("UPDATE zero_ceo_inbox SET status='answered',response=? WHERE id=? AND status='pending'",(reply,inbox[0]['id']))
                 log(c,'CEO','Reply to owner message #'+str(inbox[0]['id'])+': '+reply)
+                setval(c,'private_deferred_notice','0')
         log(c,role,'Agent report (unverified): '+(summary or 'No summary supplied'))
         mem=clean(ans.get('memory'),800)
         if mem and not fact_conflict(c,mem): c.execute('INSERT INTO zero_memory(role,body) VALUES(?,?)',(role,mem))
@@ -1465,6 +1468,31 @@ def tick():
             with db(True) as c:setval(c,'last_meeting_turn','0')
     except Stop as e:
         with db(True) as c: activity(c,'','idle',str(e))
+        # A blocked private inbox or QA item must not starve ordinary work.
+        # Retry only a previously unsent task with OpenRouter available and no customer records.
+        if str(e).startswith('No eligible AI available:'):
+            try:
+                with db(True) as c:
+                    now=time.time()
+                    daily,minute=usage(c,now);od,om=openrouter_usage(c,now)
+                    eligible=(active(c) and openrouter_enabled() and not one(c,'SELECT COUNT(*) FROM zero_orders')
+                        and setting(c,'openrouter_cost_block')!='1' and now>=float(setting(c,'openrouter_cooldown','0'))
+                        and daily<DAILY and minute<MINUTE and od<OPENROUTER_DAILY and om<1)
+                    j=select_ready(c,defer_private=True) if eligible else None
+                    if j is not None:setval(c,'cursor',j)
+                if j is not None:
+                    work_step(defer_private=True)
+                    with db(True) as c:
+                        setval(c,'last_meeting_turn','0')
+                        if one(c,"SELECT COUNT(*) FROM zero_ceo_inbox WHERE status='pending'"):
+                            if setting(c,'private_deferred_notice')!='1':log(c,'System','Private CEO inbox remains pending; an eligible ordinary turn was processed.')
+                            setval(c,'private_deferred_notice','1')
+            except Stop as deferred:
+                with db(True) as c:activity(c,'','idle',str(deferred))
+            except Exception as deferred:
+                with db(True) as c:
+                    log(c,'System','Deferred turn failed: '+type(deferred).__name__)
+                    activity(c,'','idle','Deferred turn failed: '+type(deferred).__name__)
     except Exception as e:
         msg=str(e) if isinstance(e,ProviderError) else type(e).__name__
         sqlstate=getattr(e,'sqlstate',None)

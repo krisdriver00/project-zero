@@ -451,6 +451,49 @@ class TestZero(unittest.TestCase):
    z.work_step()
    self.assertFalse(call.call_args.kwargs['eligible'])
    self.assertIsNone(call.call_args.kwargs['openrouter_prompt'])
+ def test_scheduler_defers_private_inbox_and_resumes(self):
+  import io,json
+  self.post('toggle',running=True)
+  self.post('ceo',body='PRIVATE OWNER MESSAGE TEST')
+  with z.db(True) as c:
+   z.setval(c,'cooldown',z.time.time()+1800)
+   c.execute('INSERT INTO zero_groq_calls VALUES(?,?)',(z.time.time()-120,z.GROQ_TOKEN_DAILY))
+  result={'model':'example/free-model:free','choices':[{'message':{'content':json.dumps({'summary':'Deferred ordinary work','actions':[]})}}],'usage':{'cost':0,'total_tokens':100}}
+  env={'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or','ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}
+  with patch.dict(os.environ,env),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(result).encode())) as call:
+   z.tick()
+   self.assertEqual(call.call_count,1)
+   req=call.call_args.args[0]
+   self.assertIn('openrouter.ai',req.full_url)
+   self.assertNotIn('PRIVATE OWNER MESSAGE TEST',req.data.decode())
+   self.assertEqual(self.get()['ceo_inbox'][0]['status'],'pending')
+   self.assertEqual(self.get()['providers']['last'],'OpenRouter')
+   self.assertTrue(any('Private CEO inbox remains pending' in x['body'] for x in self.get()['logs']))
+  with z.db(True) as c:
+   z.setval(c,'cooldown','0')
+   c.execute('UPDATE zero_calls SET ts=ts-120')
+  response={'candidates':[{'content':{'parts':[{'text':json.dumps({'summary':'Answered','owner_reply':'Understood','actions':[]})}]}}]}
+  with patch.dict(os.environ,env),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(response).encode())) as call:
+   z.tick()
+   self.assertEqual(call.call_count,1)
+   self.assertIn('googleapis.com',call.call_args.args[0].full_url)
+   self.assertEqual(self.get()['ceo_inbox'][0]['status'],'answered')
+ def test_scheduler_defers_private_qa(self):
+  import io,json
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   fid=z.save_file(c,'CEO','private.txt','PRIVATE QA CONTENT. '+('Detailed complete internal material. '*30))
+   reviewer=z.one(c,"SELECT reviewer FROM zero_qa WHERE artifact_id=?",(fid,))
+   roles=[r['role'] for r in z.rows(c,'SELECT role FROM agents ORDER BY role')]
+   z.setval(c,'cursor',roles.index(reviewer))
+   z.setval(c,'cooldown',z.time.time()+1800)
+   z.setval(c,'groq_cooldown',z.time.time()+1800)
+  result={'model':'example/free-model:free','choices':[{'message':{'content':json.dumps({'summary':'Routine action','actions':[]})}}],'usage':{'cost':0}}
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or','ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(result).encode())) as call:
+   z.tick()
+   self.assertEqual(call.call_count,1)
+   self.assertIn('openrouter.ai',call.call_args.args[0].full_url)
+   self.assertEqual(next(x for x in self.get()['quality'] if x['artifact_id']==fid)['status'],'pending')
  def test_openrouter_cost_mismatch_blocks_provider(self):
   import io,json
   self.post('toggle',running=True)
