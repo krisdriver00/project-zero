@@ -348,7 +348,7 @@ class TestZero(unittest.TestCase):
  def test_provider_503_increasing_cooldowns(self):
   self.post('toggle',running=True)
   err=z.urllib.error.HTTPError('https://generativelanguage.googleapis.com/',503,'unavailable',None,None)
-  with patch.object(z.urllib.request,'urlopen',side_effect=err):
+  with patch.object(z,'provider_transport',side_effect=err):
    with self.assertRaises(RuntimeError):z.ask('test')
    with z.db(True) as c:
     first=float(z.setting(c,'cooldown'))-z.time.time()
@@ -357,12 +357,36 @@ class TestZero(unittest.TestCase):
    with z.db() as c: second=float(z.setting(c,'cooldown'))-z.time.time()
   self.assertTrue(115<first<=120)
   self.assertTrue(235<second<=240)
+ def test_groq_transport_uses_httpx_no_redirects(self):
+  import httpx
+  req=z.urllib.request.Request('https://api.groq.com/openai/v1/chat/completions',data=b'{}',headers={'Authorization':'Bearer test'})
+  with patch.object(httpx,'post',return_value=httpx.Response(200,content=b'{}')) as call:
+   with z.provider_transport(req) as r:self.assertEqual(r.read(),b'{}')
+   self.assertFalse(call.call_args.kwargs['follow_redirects'])
+   self.assertEqual(call.call_args.kwargs['headers']['Authorization'],'Bearer test')
+ def test_groq_diagnostic_never_logs_raw_body(self):
+  import httpx
+  req=z.urllib.request.Request('https://api.groq.com/openai/v1/chat/completions',data=b'{}')
+  with patch.object(httpx,'post',return_value=httpx.Response(403,content=b'error code: 1010 SECRET DO NOT LOG')):
+   with self.assertRaises(z.urllib.error.HTTPError) as ctx:z.provider_transport(req)
+   self.assertEqual(z.provider_diagnostic(ctx.exception),'HTTP client rejected by gateway (1010)')
+ def test_transport_migration_preserves_quota_and_gemini_cooldown(self):
+  with z.db(True) as c:
+   z.setval(c,'v104','0')
+   z.setval(c,'groq_cooldown','1234')
+   z.setval(c,'cooldown','9876')
+   c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time(),))
+  z.init()
+  with z.db() as c:
+   self.assertEqual(z.setting(c,'groq_cooldown'),'0')
+   self.assertEqual(z.setting(c,'cooldown'),'9876')
+   self.assertEqual(z.usage(c)[0],1)
  def test_groq_is_primary_and_gemini_backup(self):
   import io,json
   self.post('toggle',running=True)
   primary=io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
   backup=io.BytesIO(b'{"candidates":[{"content":{"parts":[{"text":"{}"}]}}]}')
-  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z.urllib.request,'urlopen',side_effect=[primary,backup]) as call:
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',side_effect=[primary,backup]) as call:
    self.assertEqual(z.ask('test'),{})
    self.assertEqual(call.call_count,1)
    req=call.call_args.args[0]
@@ -380,7 +404,7 @@ class TestZero(unittest.TestCase):
   import io
   self.post('toggle',running=True)
   err=z.urllib.error.HTTPError('https://api.groq.com/',503,'unavailable',None,None)
-  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z.urllib.request,'urlopen',side_effect=[err,io.BytesIO(b'{"candidates":[{"content":{"parts":[{"text":"{}"}]}}]}')]) as call:
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',side_effect=[err,io.BytesIO(b'{"candidates":[{"content":{"parts":[{"text":"{}"}]}}]}')]) as call:
    self.assertEqual(z.ask('test'),{})
    self.assertEqual(call.call_count,2)
    st=self.get()['providers']
@@ -394,7 +418,7 @@ class TestZero(unittest.TestCase):
    for i in range(z.GROQ_DAILY):
     c.execute('INSERT INTO zero_groq_calls VALUES(?,?)',(z.time.time()-100,1000))
     c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time()-100,))
-  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z.urllib.request,'urlopen',return_value=io.BytesIO(b'{"candidates":[{"content":{"parts":[{"text":"{}"}]}}]}')) as call:
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',return_value=io.BytesIO(b'{"candidates":[{"content":{"parts":[{"text":"{}"}]}}]}')) as call:
    self.assertEqual(z.ask('test'),{})
    self.assertIn('generativelanguage.googleapis.com',call.call_args.args[0].full_url)
    with z.db(True) as c:
@@ -405,21 +429,21 @@ class TestZero(unittest.TestCase):
   import io
   self.post('toggle',running=True)
   with z.db(True) as c:z.setval(c,'cooldown',z.time.time()+1800)
-  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z.urllib.request,'urlopen',return_value=io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')) as call:
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',return_value=io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')) as call:
    self.assertEqual(z.ask('test'),{})
    self.assertEqual(call.call_count,1)
    self.assertIn('api.groq.com',call.call_args.args[0].full_url)
  def test_groq_not_enabled_by_key_alone(self):
   self.post('toggle',running=True)
   with z.db(True) as c:z.setval(c,'cooldown',z.time.time()+1800)
-  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'0','GROQ_API_KEY':'mock-groq'}),patch.object(z.urllib.request,'urlopen') as call:
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'0','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport') as call:
    with self.assertRaises(z.Stop):z.ask('test')
    call.assert_not_called()
  def test_groq_long_prompt_and_failure_limits(self):
   self.post('toggle',running=True)
   with z.db(True) as c:z.setval(c,'cooldown',z.time.time()+1800)
   err=z.urllib.error.HTTPError('https://api.groq.com/',429,'limit',{'Retry-After':'700'},None)
-  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z.urllib.request,'urlopen',side_effect=err) as call:
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',side_effect=err) as call:
    with self.assertRaises(z.Stop):z.ask('x'*30000)
    call.assert_not_called()
    with self.assertRaises(z.ProviderError):z.ask('test')

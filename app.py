@@ -1,4 +1,4 @@
-"""Project Zero v1.0.3. Existing database tables are migrated additively."""
+"""Project Zero v1.0.4. Existing database tables are migrated additively."""
 import os, json, time, threading, hmac, base64, re, sqlite3, urllib.request, urllib.parse, html, csv, io, secrets, hashlib
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -139,6 +139,9 @@ def init():
                 ('owner-budget','No debt, upfront expenditure, simulated revenue, unsolicited mass outreach, or unauthorised external commitments. Owner approvals do not activate connectors.','')]:
                 c.execute('INSERT INTO zero_facts VALUES(?,?,?,?) ON CONFLICT DO NOTHING',(key,statement,source,'2026-12-15'))
             log(c,'System','v1.0 migration: existing ledger, logs, agents, votes, files and approvals retained. Auto disabled until owner resumes.')
+        if setting(c,'v104')!='1':
+            # One-time retry after replacing the rejected HTTP client. Quota records unchanged.
+            setval(c,'groq_cooldown','0');setval(c,'groq_failures','0');setval(c,'v104','1')
         for role,name in zip(ROLES,NAMES):
             c.execute('INSERT INTO agents(role) VALUES(?) ON CONFLICT DO NOTHING',(role,))
             c.execute('INSERT INTO zero_profiles VALUES(?,?) ON CONFLICT DO NOTHING',(role,name))
@@ -205,12 +208,45 @@ def provider_failure(provider,code,retry_after=0):
         if not is_groq and not retryable and not groq_enabled(): setval(c,'running','0')
     return ProviderError(provider,code,retryable)
 
+def provider_transport(req,timeout=45):
+    if req.full_url!='https://api.groq.com/openai/v1/chat/completions':
+        return urllib.request.urlopen(req,timeout=timeout)
+    # Use a normal API HTTP client, not a browser identity. Never follow redirects with credentials.
+    import httpx
+    try:
+        response=httpx.post(req.full_url,content=req.data,headers=dict(req.header_items()),
+                            timeout=timeout,follow_redirects=False)
+    except httpx.RequestError:
+        raise urllib.error.URLError('Groq transport failure') from None
+    if response.status_code!=200:
+        raise urllib.error.HTTPError(req.full_url,response.status_code,'Provider error',
+                                     response.headers,io.BytesIO(response.content[:4096]))
+    return io.BytesIO(response.content)
+
+def provider_diagnostic(e):
+    # Recognize only known categories; no raw responses, keys, prompts or personal data in logs.
+    try:
+        body=e.read(4096).decode('utf-8','replace') if e.fp else ''
+        if re.search(r'error code:\s*1010\b',body,re.I): return 'HTTP client rejected by gateway (1010)'
+        if re.search(r'error code:\s*1020\b',body,re.I): return 'Gateway access denied (1020)'
+        data=json.loads(body)
+        err=data.get('error',{})
+        code=err.get('code','')
+        if code in ('model_permission_denied','model_not_allowed','model_access_denied'): return 'Model permission denied'
+        if code in ('invalid_api_key','invalid_api_key_error'): return 'Invalid API key'
+        if code in ('blocked_api_access','organization_restricted'): return 'Account API access restricted'
+        if e.code==403 and ('model' in str(err.get('message','')).lower() and 'blocked' in str(err.get('message','')).lower()): return 'Model blocked by account permissions'
+    except (ValueError,TypeError,AttributeError,OSError): pass
+    return ''
 def provider_request(provider,req,structured):
     try:
-        with urllib.request.urlopen(req,timeout=45) as r: result=json.load(r)
+        with provider_transport(req,timeout=45) as r: result=json.load(r)
     except urllib.error.HTTPError as e:
         try: retry_after=max(0,int(e.headers.get('Retry-After','0'))) if e.headers else 0
         except (ValueError,TypeError): retry_after=0
+        diagnostic=provider_diagnostic(e)
+        if diagnostic:
+            with db(True) as c: log(c,'System',provider+' diagnostic: '+diagnostic)
         raise provider_failure(provider,e.code,retry_after) from None
     except (urllib.error.URLError,TimeoutError,OSError):
         raise provider_failure(provider,'network failure') from None
