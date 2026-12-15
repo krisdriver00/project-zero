@@ -46,16 +46,123 @@ function box(x,y,w,d,h,color,z=0){
 }
 function ground(x,y,w,d,col){poly([[x,y,0],[x+w,y,0],[x+w,y+d,0],[x,y+d,0]],col)}
 function label(x,y,z,text,color='#19332d'){let [a,b]=project(x,y,z);ctx.font='600 11px system-ui';ctx.textAlign='center';let w=ctx.measureText(text).width+12;ctx.fillStyle='rgba(241,249,232,.95)';ctx.fillRect(a-w/2,b-12,w,17);ctx.fillStyle=color;ctx.fillText(text,a,b);return [a-w/2,b-12,w,17]}
-function tree(x,y){shadow(x-.17,y-.17,.34,.34,.6);box(x-.025,y-.025,.05,.05,.45,'#775640');let [a,b]=project(x,y,.59),r=scale*.19;for(let [dx,dy,k,c] of [[-.10,0,.72,'#417b49'],[.10,0,.70,'#3c7143'],[0,-.12,.88,'#528e51'],[-.02,.045,.8,'#619c56']]){ctx.fillStyle=c;ctx.beginPath();ctx.ellipse(a+dx*scale,b+dy*scale,r*k,r*k*.82,0,0,Math.PI*2);ctx.fill()}}
+function tree(x,y){box(x-.025,y-.025,.05,.05,.45,'#775640');let [a,b]=project(x,y,.59),r=scale*.19;for(let [dx,dy,k,c] of [[-.10,0,.72,'#417b49'],[.10,0,.70,'#3c7143'],[0,-.12,.88,'#528e51'],[-.02,.045,.8,'#619c56']]){ctx.fillStyle=c;ctx.beginPath();ctx.ellipse(a+dx*scale,b+dy*scale,r*k,r*k*.82,0,0,Math.PI*2);ctx.fill()}}
 function lamp(x,y){box(x-.015,y-.015,.03,.03,.56,'#4c5553');box(x-.03,y-.03,.06,.06,.065,'#f4dd98',.56)}
-function garden(x,y){ground(x-.7,y-.7,1.4,1.4,'#a5bb83');ground(x-.08,y-.7,.16,1.4,'#d5cbbb');ground(x-.7,y-.08,1.4,.16,'#d5cbbb');tree(x-.38,y-.38);tree(x+.38,y+.38);box(x-.42,y+.34,.3,.11,.07,'#9e7953');box(x+.15,y-.44,.33,.1,.07,'#9e7953')}
+function garden(x,y){tree(x-.38,y-.38);tree(x+.38,y+.38);box(x-.42,y+.34,.3,.11,.07,'#9e7953');box(x+.15,y-.44,.33,.1,.07,'#9e7953')}
 
 function lot(i){if(i===0)return [0,0];let j=i-1,r=1+Math.floor(j/8),a=(j%8)*Math.PI/4;return [Math.round(Math.cos(a))*r*2.1,Math.round(Math.sin(a))*r*2.1]}
 function displayName(role){return names[role]||state?.divisions?.find(d=>'@division:'+d.id===role)?.name||role}
 function places(){let fixed=['CEO','Finance','Research','Development','Marketing','Sales','Operations'];let agents=[...state.agents].sort((a,b)=>{let i=fixed.indexOf(a.role),j=fixed.indexOf(b.role);return (i<0?99:i)-(j<0?99:j)||a.name.localeCompare(b.name,undefined,{numeric:true})});return [...agents.map(a=>({...a,person:true})),{role:'@advice',person:false},{role:'@tools',person:false},...state.divisions.map(d=>({role:'@division:'+d.id,person:false,template:d.template}))]}
-function routeTo(p,x,y,tx,ty){ // navigate via the nearest horizontal and vertical street, then the destination frontage
- let ry=Math.round((p.y-1.05)/2.1)*2.1+1.05,dy=ty+1.05,rx=Math.round((p.x-1.05)/2.1)*2.1+1.05,dx=tx+1.05;
- return [[p.x,ry],[rx,ry],[rx,dy],[dx,dy],[tx+.67,dy],[tx+.67,ty+.72]]
+// Pedestrians navigate an orthogonal grid. At 0.21 units the grid aligns
+// exactly with streets (2.1 units apart) and allows room for two walkers.
+const GRID=.21, GAP=.22, slots=new Map();let planningState=null,planningSecond=-1,cachedPlans=new Map();
+const gridPoint=(x,y)=>[Math.round(x/GRID),Math.round(y/GRID)];
+const worldPoint=(x,y)=>[x*GRID,y*GRID];
+const gkey=(x,y)=>x+','+y;
+function stableCoords(sites){
+ if(!slots.has('CEO'))slots.set('CEO',0);if(!slots.has('@plaza'))slots.set('@plaza',1);
+ for(const a of sites)if(!slots.has(a.role))slots.set(a.role,slots.size);
+ return new Map(sites.map(a=>[a.role,lot(slots.get(a.role))]));
+}
+function walkable(gx,gy,coords,extra=[]){
+ let [x,y]=worldPoint(gx,gy);
+ for(let [bx,by] of coords.values()){
+  if(Math.abs(x-bx)<.78&&Math.abs(y-by)<.65)return false;
+  if(Math.hypot(x-bx-.82,y-by+.68)<.27)return false;
+ }
+ return !extra.some(p=>Math.hypot(x-p.x,y-p.y)<GAP);
+}
+function nearestFree(x,y,coords,reserved=new Set(),exclude=[]){
+ let [gx,gy]=gridPoint(x,y);
+ for(let r=0;r<18;r++){
+  let candidates=[];
+  for(let dx=-r;dx<=r;dx++)for(let dy=-r;dy<=r;dy++){
+   if(Math.max(Math.abs(dx),Math.abs(dy))!==r)continue;
+   let a=gx+dx,b=gy+dy,k=gkey(a,b);
+   if(!reserved.has(k)&&walkable(a,b,coords,exclude))candidates.push([a,b]);
+  }
+  if(candidates.length){
+   candidates.sort((a,b)=>Math.hypot(a[0]-gx,a[1]-gy)-Math.hypot(b[0]-gx,b[1]-gy));
+   return candidates[0]
+  }
+ }
+ return null;
+}
+function pathTo(p,goal,coords,extra=[]){
+ // A* with a Manhattan heuristic; static obstacles plus temporary blocked cells.
+ const start=nearestFree(p.x,p.y,coords,new Set(),extra);if(!goal||!start)return [];
+ const sk=gkey(...start),gk=gkey(...goal);
+ if(sk===gk)return [worldPoint(...goal)];
+ const open=[{pos:start,k:sk,g:0,f:0}],cost=new Map([[sk,0]]),prev=new Map(),closed=new Set();
+ const margin=18,minX=Math.min(start[0],goal[0])-margin,maxX=Math.max(start[0],goal[0])+margin,minY=Math.min(start[1],goal[1])-margin,maxY=Math.max(start[1],goal[1])+margin;
+ for(let count=0;open.length&&count<14000;count++){
+  let j=0;for(let i=1;i<open.length;i++)if(open[i].f<open[j].f)j=i;
+  const q=open.splice(j,1)[0];if(closed.has(q.k))continue;closed.add(q.k);
+  if(q.k===gk){let path=[],k=gk;while(k!==sk){path.push(worldPoint(...k.split(',').map(Number)));k=prev.get(k);if(k==null)return []}path.reverse();return [worldPoint(...start),...path]}
+  for(let [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+   let x=q.pos[0]+dx,y=q.pos[1]+dy,k=gkey(x,y);if(x<minX||x>maxX||y<minY||y>maxY||closed.has(k)||!walkable(x,y,coords,k===gk?[]:extra))continue;
+   let g=q.g+1;if(g>=(cost.get(k)??Infinity))continue;
+   cost.set(k,g);prev.set(k,q.k);open.push({pos:[x,y],k,g,f:g+Math.abs(x-goal[0])+Math.abs(y-goal[1])});
+  }
+ }
+ return [];
+}
+function reserveGoal(x,y,coords,reserved){
+ let q=nearestFree(x,y,coords,reserved);if(q){reserved.add(gkey(...q)); // one grid square of minimum separation
+ for(let [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]])reserved.add(gkey(q[0]+dx,q[1]+dy));}
+ return q;
+}
+function makePlans(sites,coords,meeting,eligible,now){
+ const agents=sites.filter(a=>a.person),plans=new Map(),reserved=new Set();
+ const plan=(role,dest,x,y,key,reason='')=>{let q=reserveGoal(x,y,coords,reserved);if(q)plans.set(role,{destination:dest,q,key:key+':'+gkey(...q),reason})};
+ if(meeting){
+  let n=0;for(let a of agents.filter(a=>eligible.has(a.role))){
+   // Separate standing positions in the civic area; overflow finds nearby public paving.
+   let col=n%5,row=Math.floor(n/5);plan(a.role,'CEO',1.26+col*.42,-.84+row*.42,'meeting:'+motion()?.id);n++;
+  }
+ }else if(state.running){
+  let visits=state.visits.filter(v=>Date.now()/1000-v.ts<100).sort((a,b)=>b.ts-a.ts);
+  for(let v of visits){
+   if(plans.has(v.role)||!coords.has(v.destination)||!coords.has(v.role))continue;
+   let [x,y]=coords.get(v.destination),target=agents.find(a=>a.role===v.destination);
+   let key='visit:'+v.role+':'+v.ts;
+   if(target&&target.role!==v.role&&!plans.has(target.role)){
+    // Both participants intentionally approach the same frontage, not the same coordinate.
+    plan(target.role,target.role,x-.21,y+.84,key+':listen','Meeting '+v.role);
+    plan(v.role,target.role,x+.21,y+.84,key+':speak',v.detail);
+   }else if(!target){plan(v.role,v.destination,x+.21,y+.84,key,v.detail)}
+  }
+ }
+ for(let a of agents){
+  if(plans.has(a.role))continue;
+  let [x,y]=coords.get(a.role),p=people.get(a.role),activity=state.activity?.[0],active=state.running&&activity?.role===a.role&&state.busy;
+  // Idle residents can take a small walk to the pavement or neighbouring open space.
+  // This is decorative, not a claim that work occurred.
+  let slot=state.running?Math.floor((now/1000+(p?.n||0)*7)/30)%4:0;
+  let offsets=[[0,.84],[-.84,.84],[-.84,0],[.84,.84]],o=active?offsets[0]:offsets[slot];
+  plan(a.role,a.role,x+o[0],y+o[1],active?'working':'idle:'+slot);
+ }
+ return plans;
+}
+function movePerson(a,p,plan,coords,now){
+ if(!plan)return;
+ if(p.plan!==plan.key){p.plan=plan.key;p.dest=plan.destination;p.goal=plan.q;p.route=pathTo(p,p.goal,coords);p.stuck=0;p.arrived=false;}
+ if(!p.route.length){p.walking=false;p.arrived=Math.hypot(p.x-plan.q[0]*GRID,p.y-plan.q[1]*GRID)<.08;if(!p.arrived&&(!p.retry||now-p.retry>1800)){p.retry=now;p.route=pathTo(p,p.goal,coords,[...people.entries()].filter(([role])=>role!==a.role).map(([,o])=>o))}return}
+ let [tx,ty]=p.route[0],dx=tx-p.x,dy=ty-p.y,d=Math.hypot(dx,dy);
+ if(d<.025){p.x=tx;p.y=ty;p.route.shift();p.walking=false;return}
+ let step=Math.min(d,dt*1.05),nx=p.x+dx/d*step,ny=p.y+dy/d*step;
+ let blockers=[...people.entries()].filter(([role,o])=>role!==a.role&&coords.has(role)&&Math.hypot(nx-o.x,ny-o.y)<GAP).map(([,o])=>o);
+ if(blockers.length){
+  p.walking=false;p.stuck=(p.stuck||0)+dt;
+  if(p.stuck>1.1&&(!p.retry||now-p.retry>1200)){p.retry=now;p.stuck=0;
+   let occupied=[...people.entries()].filter(([role])=>role!==a.role).map(([,o])=>o);
+   let route=pathTo(p,p.goal,coords,occupied);if(route.length)p.route=route;
+  }
+  return;
+ }
+ // Never cross a building footprint; waypoints themselves were checked by A*.
+ if([...coords.values()].some(([x,y])=>Math.abs(nx-x)<.70&&Math.abs(ny-y)<.57)){p.walking=false;p.route=pathTo(p,p.goal,coords);return}
+ p.x=nx;p.y=ny;p.walking=true;p.stuck=0;
 }
 // All four facades are modelled. Decals are drawn on their own visible wall
 // before roofs and trim, rather than on top of the completed building.
@@ -96,7 +203,7 @@ function pitchedRoof(x,y,h){
  ]);
 }
 function building(a,i,x,y){
- ground(x-.89,y-.82,1.78,1.64,'#c5c8b6');ground(x-.78,y-.70,1.56,1.40,'#d6d3bf');shadow(x-.62,y-.48,1.24,.96,.85);
+
  let c=colors[a.role]||(a.template==='shop'?'#d3a05e':'#b7a3d6'),h=i===0?.95:.52+(i%3)*.13;
  // Draw exposed wall faces only. Their details can never appear through the roof.
  for(let side=0;side<4;side++)wall(x,y,h,side,c,a.template);
@@ -117,12 +224,12 @@ function building(a,i,x,y){
 }
 // Camera-facing character silhouette: two independently animated legs remain
 // separated even at side-on and rear camera angles, instead of overlapping cubes.
-function resident(a,p,t){
+function resident(a,p,t,ghost=false){
  const x=p.x,y=p.y,[sx,sy]=project(x,y),u=scale,walking=p.walking;
  const stride=walking?Math.sin(t*8+p.phase):0,bob=walking?Math.abs(stride)*.018:0;
  const c=['#d27956','#4c829a','#bd9250','#866baa'][p.n%4],skin=['#e0b092','#b77f58','#ecc3a1','#946449'][p.n%4];
  const draw=(points,fill)=>{ctx.beginPath();for(let i=0;i<points.length;i++){let [px,py]=points[i];if(i)ctx.lineTo(sx+px*u,sy+py*u);else ctx.moveTo(sx+px*u,sy+py*u)}ctx.closePath();ctx.fillStyle=fill;ctx.fill()};
- ctx.fillStyle='rgba(26,51,43,.19)';ctx.beginPath();ctx.ellipse(sx,sy+u*.014,u*.115,u*.041,0,0,Math.PI*2);ctx.fill();
+ if(ghost){ctx.globalAlpha=.70;ctx.fillStyle='rgba(235,244,223,.65)';ctx.fillRect(sx-u*.15,sy-u*.51,u*.30,u*.55)}
  // Back/front limbs have contrasting trousers and shoes.
  for(let side of [-1,1]){
    const lift=Math.max(0,side*stride)*.040,offset=side*.047,foot=offset+side*stride*.027;
@@ -141,16 +248,44 @@ function resident(a,p,t){
  draw([[-.061,-.45-bob],[.061,-.45-bob],[.057,-.349-bob],[-.057,-.349-bob]],skin);
  draw([[-.067,-.47-bob],[.067,-.47-bob],[.067,-.419-bob],[-.066,-.419-bob]],'#534a40');
  ctx.fillStyle='#26333a';ctx.fillRect(sx-u*.031,sy-u*(.396+bob),u*.012,u*.012);ctx.fillRect(sx+u*.019,sy-u*(.396+bob),u*.012,u*.012);
- let l=label(x,y,.60,a.name);hit.push({rect:l,role:a.role});hit.push({rect:[sx-u*.13,sy-u*.49,u*.26,u*.49],role:a.role})
+ ctx.globalAlpha=1;let l=label(x,y,.60,a.name);hit.push({rect:l,role:a.role});hit.push({rect:[sx-u*.13,sy-u*.49,u*.26,u*.49],role:a.role})
 }
-function frame(now){requestAnimationFrame(frame);if(!state)return;let r=canvas.getBoundingClientRect(),dpr=Math.min(2,devicePixelRatio||1);if(canvas.width!==Math.round(r.width*dpr)||canvas.height!==Math.round(r.height*dpr)){canvas.width=Math.round(r.width*dpr);canvas.height=Math.round(r.height*dpr)}ctx.setTransform(dpr,0,0,dpr,0,0);W=r.width;H=r.height;dt=Math.min(.05,(now-last)/1000||.016);last=now;let sites=places(),extent=Math.max(4,Math.ceil((sites.length-1)/8)*2.1+1.6);scale=Math.min(W/(extent*2.7),H/(extent*1.5))*zoom;ctx.clearRect(0,0,W,H);ctx.fillStyle='#91b58d';ctx.fillRect(0,0,W,H);ground(-extent,-extent,extent*2,extent*2,'#82ad77');for(let i=-extent;i<=extent;i+=.5){ground(i,-extent,.009,extent*2,'#84b07b');ground(-extent,i,extent*2,.009,'#84b07b')}for(let k=-Math.ceil(extent/2.1);k<=Math.ceil(extent/2.1);k++){let n=k*2.1+1.05;ground(n-.34,-extent,.68,extent*2,'#c5c9bc');ground(-extent,n-.34,extent*2,.68,'#c5c9bc');ground(n-.24,-extent,.48,extent*2,'#626f70');ground(-extent,n-.24,extent*2,.48,'#626f70');for(let j=-extent;j<extent;j+=.65){ground(n-.018,j,.036,.28,'#e1e0c5');ground(j,n-.018,.28,.036,'#e1e0c5')}}ground(-.95,-.92,1.9,1.84,'#d5d6b9');for(let gx=-1;gx<=1;gx++)for(let gy=-1;gy<=1;gy++){let xx=gx*2.1+1.05,yy=gy*2.1+1.05;for(let j=-2;j<=2;j++){ground(xx-.18,yy+.29+j*.055,.36,.025,'#eee9dc');ground(xx+.29+j*.055,yy-.18,.025,.36,'#eee9dc')}}hit=[];let objects=[];let m=motion(),meeting=!!m&&state.running,eligible=new Set(state.electorate.filter(v=>v.motion===m?.id).map(v=>v.role));let coords=new Map(sites.map((a,i)=>[a.role,lot(i)]));let occupied=new Set([...coords.values()].map(q=>q.join(',')));for(let i=1;i<=(sites.length<=9?8:16);i++){let [x,y]=lot(i);if(!occupied.has([x,y].join(','))){objects.push({x,y,draw:()=>garden(x,y)})}}for(let q of [[1.38,1.38],[-1.38,1.38],[1.38,-1.38],[-1.38,-1.38]])objects.push({x:q[0],y:q[1],draw:()=>lamp(...q)});
+function obscured(p,coords){
+ const [sx,sy]=project(p.x,p.y);const bodyDepth=p.x*Math.sin(angle)+p.y*Math.cos(angle);
+ for(let [x,y] of coords.values()){
+  const front=x*Math.sin(angle)+y*Math.cos(angle);
+  if(front<=bodyDepth+.08)continue;
+  let pts=[];for(let dx of [-.65,.65])for(let dy of [-.51,.51])for(let z of [0,1.15])pts.push(project(x+dx,y+dy,z));
+  let minX=Math.min(...pts.map(q=>q[0])),maxX=Math.max(...pts.map(q=>q[0])),minY=Math.min(...pts.map(q=>q[1])),maxY=Math.max(...pts.map(q=>q[1]));
+  if(sx+scale*.13>minX&&sx-scale*.13<maxX&&sy>minY&&sy-scale*.48<maxY)return true
+ }
+ return false;
+}
+function frame(now){requestAnimationFrame(frame);if(!state)return;let r=canvas.getBoundingClientRect(),dpr=Math.min(2,devicePixelRatio||1);if(canvas.width!==Math.round(r.width*dpr)||canvas.height!==Math.round(r.height*dpr)){canvas.width=Math.round(r.width*dpr);canvas.height=Math.round(r.height*dpr)}ctx.setTransform(dpr,0,0,dpr,0,0);W=r.width;H=r.height;dt=Math.min(.05,(now-last)/1000||.016);last=now;let sites=places(),coords=stableCoords(sites),extent=Math.max(4,...[...coords.values()].map(([x,y])=>Math.max(Math.abs(x),Math.abs(y))+1.6));scale=Math.min(W/(extent*2.7),H/(extent*1.5))*zoom;ctx.clearRect(0,0,W,H);ctx.fillStyle='#91b58d';ctx.fillRect(0,0,W,H);ground(-extent,-extent,extent*2,extent*2,'#82ad77');for(let i=-extent;i<=extent;i+=.5){ground(i,-extent,.009,extent*2,'#84b07b');ground(-extent,i,extent*2,.009,'#84b07b')}for(let k=-Math.ceil(extent/2.1);k<=Math.ceil(extent/2.1);k++){let n=k*2.1+1.05;ground(n-.34,-extent,.68,extent*2,'#c5c9bc');ground(-extent,n-.34,extent*2,.68,'#c5c9bc');ground(n-.24,-extent,.48,extent*2,'#626f70');ground(-extent,n-.24,extent*2,.48,'#626f70');for(let j=-extent;j<extent;j+=.65){ground(n-.018,j,.036,.28,'#e1e0c5');ground(j,n-.018,.28,.036,'#e1e0c5')}}ground(-.95,-.92,1.9,1.84,'#d5d6b9');for(let gx=-1;gx<=1;gx++)for(let gy=-1;gy<=1;gy++){let xx=gx*2.1+1.05,yy=gy*2.1+1.05;for(let j=-2;j<=2;j++){ground(xx-.18,yy+.29+j*.055,.36,.025,'#eee9dc');ground(xx+.29+j*.055,yy-.18,.025,.36,'#eee9dc')}}hit=[];let objects=[];let m=motion(),meeting=!!m&&state.running,eligible=new Set(state.electorate.filter(v=>v.motion===m?.id).map(v=>v.role));let occupied=new Set([...coords.values()].map(q=>q.join(',')));ground(1.20,-.91,1.80,1.82,'#d9d4bf');ground(1.28,-.83,1.64,1.66,'#c9d0c1');for(let k=1.34;k<2.98;k+=.21){ground(k,-.83,.013,1.66,'#b9c1b3')}for(let k=-.81;k<.83;k+=.21){ground(1.28,k,1.64,.013,'#b9c1b3')}for(let i=2;i<=(sites.length<=8?8:16);i++){let [x,y]=lot(i);if(!occupied.has([x,y].join(','))){ground(x-.7,y-.7,1.4,1.4,'#a5bb83');ground(x-.08,y-.7,.16,1.4,'#d5cbbb');ground(x-.7,y-.08,1.4,.16,'#d5cbbb');objects.push({x,y,draw:()=>garden(x,y)})}}for(let q of [[1.38,1.38],[-1.38,1.38],[1.38,-1.38],[-1.38,-1.38]])objects.push({x:q[0],y:q[1],draw:()=>lamp(...q)});
 
-sites.forEach((a,i)=>{let [x,y]=lot(i);objects.push({x,y,draw:()=>building(a,i,x,y)});objects.push({x:x+.82,y:y-.68,draw:()=>tree(x+.82,y-.68)});if(!a.person)return;
-let p=people.get(a.role);if(!p){p={x:x+.67,y:y+.72,n:i,phase:i*1.7,dest:a.role,origin:[x,y],route:[]};people.set(a.role,p)}
-let t=now/1000,gather=meeting&&eligible.has(a.role),recent=state.visits.find(v=>v.role===a.role&&Date.now()/1000-v.ts<150),destination=gather?'CEO':state.running&&recent&&coords.has(recent.destination)?recent.destination:a.role;
-let [gx,gy]=coords.get(destination)||[x,y];let tx=gx+.67,ty=gy+.72;if(gather){tx=gx+Math.cos(i*2.4)*.8;ty=gy+1.05+Math.sin(i*2.4)*.33;}
-if(p.dest!==destination||p.gather!==gather){p.route=routeTo(p,p.origin[0],p.origin[1],gx,gy);p.route[p.route.length-1]=[tx,ty];p.dest=destination;p.gather=gather;p.origin=[gx,gy]}
-if(p.route?.length){[tx,ty]=p.route[0];if(Math.hypot(tx-p.x,ty-p.y)<.055){p.route.shift();if(p.route.length)[tx,ty]=p.route[0]}}
-let dx=tx-p.x,dy=ty-p.y,dist=Math.hypot(dx,dy),step=Math.min(dist,dt*1.2);p.walking=dist>.03;if(dist>.01){p.x+=dx/dist*step;p.y+=dy/dist*step}objects.push({x:p.x,y:p.y,draw:()=>resident(a,p,t)})});objects.sort((a,b)=>project(a.x,a.y)[1]-project(b.x,b.y)[1]).forEach(o=>o.draw());let act=state.activity[0]||{},speaker=people.get(act.role);if(!meeting){let v=state.visits.filter(v=>Date.now()/1000-v.ts<150).sort((a,b)=>b.ts-a.ts)[0];if(v){speaker=people.get(v.role);if(speaker){let [sx,sy]=project(speaker.x,speaker.y,.8);ctx.font='12px system-ui';let text=v.detail.slice(0,40),w=ctx.measureText(text).width+16;ctx.fillStyle='#f6f3dd';ctx.fillRect(sx-w/2,sy-19,w,19);ctx.textAlign='center';ctx.fillStyle='#233c31';ctx.fillText(text,sx,sy-5)}}}if(meeting&&speaker&&['debate','vote'].includes(act.phase)){let v=state.debate.filter(x=>x.motion===m.id&&x.role===act.role).at(-1),vote=state.votes.find(x=>x.motion===m.id&&x.role===act.role);let msg=vote?(vote.agree?'AGREE: ':'DISAGREE: ')+vote.reason:v?.argument|| (state.busy?'Thinking about the motion…':'Awaiting next turn');let [sx,sy]=project(speaker.x,speaker.y,.8);let lines=msg.match(/.{1,36}(?:\s|$)|.{1,36}/g)?.slice(0,3)||[];ctx.font='12px system-ui';ctx.textAlign='left';let bw=Math.min(250,Math.max(90,...lines.map(x=>ctx.measureText(x).width))+18),bx=Math.max(4,Math.min(W-bw-4,sx-bw/2)),by=Math.max(4,sy-lines.length*15-18);ctx.fillStyle='#f6f3dd';ctx.fillRect(bx,by,bw,lines.length*15+12);ctx.fillStyle='#233c31';lines.forEach((l,i)=>ctx.fillText(l,bx+8,by+15+15*i))}
+// All surfaces and shadows first: later paving can no longer paint over legs.
+sites.forEach((a,i)=>{
+ let [x,y]=coords.get(a.role);
+ ground(x-.89,y-.82,1.78,1.64,'#c5c8b6');ground(x-.78,y-.70,1.56,1.40,'#d6d3bf');shadow(x-.62,y-.48,1.24,.96,.85);shadow(x+.65,y-.85,.34,.34,.6);
+ objects.push({x,y,draw:()=>building(a,i,x,y)});objects.push({x:x+.82,y:y-.68,draw:()=>tree(x+.82,y-.68)});
+ if(!a.person)return;
+ if(!people.has(a.role)){let q=nearestFree(x,y+.84,coords);let [px,py]=q?worldPoint(...q):[x,y+.84];people.set(a.role,{x:px,y:py,n:i,phase:i*1.7,dest:a.role,route:[],walking:false})}
+});
+if(planningState!==state||planningSecond!==Math.floor(now/1000)){planningState=state;planningSecond=Math.floor(now/1000);cachedPlans=makePlans(sites,coords,meeting,eligible,now)}
+let plans=cachedPlans,ghosts=[],activePeople=[];
+for(let a of sites.filter(a=>a.person)){
+ let p=people.get(a.role);
+ if(state.running)movePerson(a,p,plans.get(a.role),coords,now);else p.walking=false;
+ let [sx,sy]=project(p.x,p.y);
+ ctx.fillStyle='rgba(26,51,43,.18)';ctx.beginPath();ctx.ellipse(sx,sy+scale*.014,scale*.115,scale*.041,0,0,Math.PI*2);ctx.fill();
+ if(obscured(p,coords))ghosts.push({a,p});else objects.push({x:p.x,y:p.y,draw:()=>resident(a,p,now/1000)});
+ activePeople.push({a,p})
+}
+objects.sort((a,b)=>project(a.x,a.y)[1]-project(b.x,b.y)[1]).forEach(o=>o.draw());
+// A translucent silhouette indicates a resident behind a building rather than
+// cutting off their legs or falsely moving them onto the roof.
+ghosts.forEach(({a,p})=>resident(a,p,now/1000,true));
+ if(meeting){label(2.1,-.78,.08,'Town Hall plaza')} 
+let act=state.activity[0]||{},speaker=people.get(act.role);if(!meeting){let v=state.visits.filter(v=>Date.now()/1000-v.ts<150).sort((a,b)=>b.ts-a.ts)[0];if(v){speaker=people.get(v.role);if(speaker&&((people.has(v.destination)&&Math.hypot(speaker.x-people.get(v.destination).x,speaker.y-people.get(v.destination).y)<.85&&speaker.arrived&&people.get(v.destination).arrived)||(!people.has(v.destination)&&speaker.arrived))){let [sx,sy]=project(speaker.x,speaker.y,.8);ctx.font='12px system-ui';let text=v.detail.slice(0,40),w=ctx.measureText(text).width+16;ctx.fillStyle='#f6f3dd';ctx.fillRect(sx-w/2,sy-19,w,19);ctx.textAlign='center';ctx.fillStyle='#233c31';ctx.fillText(text,sx,sy-5)}}}if(meeting&&speaker&&speaker.arrived&&['debate','vote'].includes(act.phase)){let v=state.debate.filter(x=>x.motion===m.id&&x.role===act.role).at(-1),vote=state.votes.find(x=>x.motion===m.id&&x.role===act.role);let msg=vote?(vote.agree?'AGREE: ':'DISAGREE: ')+vote.reason:v?.argument|| (state.busy?'Thinking about the motion…':'Awaiting next turn');let [sx,sy]=project(speaker.x,speaker.y,.8);let lines=msg.match(/.{1,36}(?:\s|$)|.{1,36}/g)?.slice(0,3)||[];ctx.font='12px system-ui';ctx.textAlign='left';let bw=Math.min(250,Math.max(90,...lines.map(x=>ctx.measureText(x).width))+18),bx=Math.max(4,Math.min(W-bw-4,sx-bw/2)),by=Math.max(4,sy-lines.length*15-18);ctx.fillStyle='#f6f3dd';ctx.fillRect(bx,by,bw,lines.length*15+12);ctx.fillStyle='#233c31';lines.forEach((l,i)=>ctx.fillText(l,bx+8,by+15+15*i))}
 }
 canvas.addEventListener('pointerdown',e=>{drag={x:e.clientX,angle};dragged=false;canvas.setPointerCapture(e.pointerId)});canvas.addEventListener('pointermove',e=>{if(drag&&Math.abs(e.clientX-drag.x)>4){dragged=true;angle=drag.angle+(e.clientX-drag.x)/180}});canvas.addEventListener('pointerup',e=>{if(!dragged){let r=canvas.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top,h=hit.slice().reverse().find(a=>x>=a.rect[0]&&x<=a.rect[0]+a.rect[2]&&y>=a.rect[1]&&y<=a.rect[1]+a.rect[3]);if(h){selected=h.role;if(selected==='@advice')tab='Advisory';else if(selected==='@tools')tab='Tools';else if(selected.startsWith('@division:'))tab='Divisions';lastTabKey='';drawUI()}}drag=null});canvas.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.45,Math.min(2.3,zoom-e.deltaY*.001))},{passive:false});refresh();setInterval(refresh,4000);requestAnimationFrame(frame);
