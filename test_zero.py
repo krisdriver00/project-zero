@@ -60,7 +60,11 @@ class TestZero(unittest.TestCase):
   with z.db(True) as c:
    z.perform(c,f['role'],{'kind':'complete','task_id':t['id'],'file_id':f['id']})
    z.perform(c,f['role'],{'kind':'approval','title':'Payment setup','detail':'Request owner configuration'})
-  s=self.get();self.assertEqual(s['tasks'][0]['status'],'done');self.post('approval/'+str(s['approvals'][0]['id']),status='approved');self.assertEqual(self.get()['approvals'][0]['status'],'approved')
+  s=self.get();self.assertEqual(s['tasks'][0]['status'],'awaiting review')
+  review=next(q for q in s['quality'] if q['kind']=='task')
+  with patch.object(z,'ask',return_value={'accept':True,'feedback':'Mock review accepted actual file'}): z.qa_step(review['reviewer'])
+  self.assertEqual(self.get()['tasks'][0]['status'],'done')
+  self.post('approval/'+str(s['approvals'][0]['id']),status='approved');self.assertEqual(self.get()['approvals'][0]['status'],'approved')
  def test_quota(self):
   self.post('toggle',running=True)
   for i in range(z.MINUTE):z.reserve_call(100000)
@@ -90,11 +94,14 @@ class TestZero(unittest.TestCase):
    for _ in range(7): z.town_step()
   s=self.get(); self.assertEqual(len(s['agents']),7); self.assertEqual(s['motions'][0]['kind'],'division');did=s['divisions'][0]['id']
   with z.db(True) as c:
-   self.assertTrue(z.extension_action(c,'Sales',{'kind':'product','title':'<script>alert(1)</script>','detail':'Original public copy','body':'secret paid file','price_pence':500,'division_id':did}))
+   self.assertTrue(z.extension_action(c,'Sales',{'kind':'product','title':'<script>alert(1)</script>','detail':'Original public copy','body':'secret paid file: Step one, prepare a useful document. Step two, follow this original sample and inspect the finished output.','price_pence':500,'division_id':did}))
   p=self.get()['products'][0];pid=p['id'];self.assertEqual(self.client.get('/api/product/'+str(pid)+'/download').status_code,401)
   self.post('store',enabled=True);self.assertNotIn('Original public copy',self.client.get('/shop').text)
   self.assertEqual(self.post('product/'+str(pid),status='published',version='bad').status_code,409)
   self.assertEqual(self.post('product/'+str(pid),status='published',version=p['version'],checkout='https://evil.example').status_code,400)
+  self.assertEqual(self.post('product/'+str(pid),status='published',version=p['version']).status_code,409)
+  qa=next(q for q in self.get()['quality'] if q['kind']=='product')
+  with patch.object(z,'ask',return_value={'accept':True,'feedback':'Reviewed actual sample content'}):z.qa_step(qa['reviewer'])
   self.assertEqual(self.post('product/'+str(pid),status='published',version=p['version']).status_code,200)
   page=self.client.get('/shop').text;self.assertIn('Original public copy',page);self.assertNotIn('<script>alert',page);self.assertNotIn('secret paid file',page)
   with z.db(True) as c:z.extension_action(c,'Sales',{'kind':'reprice','product_id':pid,'price_pence':600})
@@ -223,7 +230,7 @@ class TestZero(unittest.TestCase):
    fid=z.one(c,"INSERT INTO zero_files(role,name,body) VALUES('Sales','offer.txt','sample') RETURNING id")
    self.assertFalse(z.objective_update(c,'CEO',{'evidence_kind':'file','evidence_id':fid,'detail':'belongs to Sales'}))
    self.assertTrue(z.objective_update(c,'Sales',{'evidence_kind':'file','evidence_id':fid,'detail':'Offer draft, next request permission'}))
-  s=self.get();self.assertEqual(next(x for x in s['objectives'] if x['role']=='Sales')['status'],'evidence submitted')
+  s=self.get();self.assertEqual(next(x for x in s['objectives'] if x['role']=='Sales')['status'],'awaiting review')
   self.assertEqual(s['revenue'],0)
  def test_provider_503_increasing_cooldowns(self):
   self.post('toggle',running=True)
@@ -237,4 +244,54 @@ class TestZero(unittest.TestCase):
    with z.db() as c: second=float(z.setting(c,'cooldown'))-z.time.time()
   self.assertTrue(115<first<=120)
   self.assertTrue(235<second<=240)
+ def test_placeholder_rejected_and_revision_linked(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   fid=z.save_file(c,'Development','sample.txt','Original sample digital text optimization deliverable, comprising a professional writing polish example, structural refinement checklist, and formatting guide for freelance buyers and creators.')
+  q=next(q for q in self.get()['quality'] if q['artifact_id']==fid)
+  self.assertNotEqual(q['author'],q['reviewer'])
+  self.assertFalse(z.qa_step('Development'))
+  with patch.object(z,'ask') as call:
+   z.qa_step(q['reviewer']);call.assert_not_called()
+  self.assertEqual(self.get()['quality'][0]['status'],'revision required')
+  with z.db(True) as c:
+   self.assertIsNone(z.save_file(c,'Sales','revision.txt','stolen revision',q['id']))
+   fid2=z.save_file(c,'Development','sample-v2.txt','Before: we ofer good servise. After: We offer reliable service. Checklist: verify spelling; remove repeated words; apply consistent headings.',q['id'])
+  self.assertNotEqual(fid,fid2)
+  q2=self.get()['quality'][0];self.assertEqual(q2['parent_id'],q['id'])
+  with patch.object(z,'ask',return_value={'accept':True,'feedback':'Before and after, with checklist'} ) as call:
+   z.qa_step(q2['reviewer'])
+   self.assertIn('Before: we ofer',call.call_args.args[0])
+  self.assertEqual(self.get()['quality'][0]['status'],'accepted')
+ def test_ceo_owner_question_and_reply(self):
+  self.assertEqual(self.client.post('/api/ceo',json={'body':'not authorized'}).status_code,401)
+  self.post('toggle',running=True);sent=self.post('ceo',body='Alex, what is blocking our first sale?')
+  self.assertEqual(sent.status_code,200)
+  with z.db(True) as c:z.setval(c,'cursor','1')
+  with patch.object(z,'ask',return_value={'owner_reply':'We need a verified sales channel.','summary':'Answered owner','actions':[]}) as call:
+   z.work_step()
+   self.assertIn('Alex, what is blocking our first sale?',call.call_args.args[0])
+   self.assertIn('You are CEO',call.call_args.args[0])
+  self.assertEqual(self.get()['ceo_inbox'][0]['status'],'answered')
+  self.assertIn('verified sales channel',self.get()['ceo_inbox'][0]['response'])
+  mid=self.post('ceo',body='Second question').json()['id']
+  self.post('ceo/'+str(mid)+'/cancel')
+  self.assertEqual(self.get()['ceo_inbox'][0]['status'],'cancelled')
+ def test_approval_reason_history_and_reopen(self):
+  with z.db(True) as c:z.perform(c,'Sales',{'kind':'approval','title':'Outreach','detail':'Need channel'})
+  aid=self.get()['approvals'][0]['id']
+  self.post('approval/'+str(aid),status='rejected',reason='Please name the platform first.')
+  self.post('approval/'+str(aid),status='pending',reason='Will review revised proposal.')
+  s=self.get()
+  self.assertEqual(s['approvals'][0]['status'],'pending')
+  self.assertEqual(len(s['approval_history']),2)
+  self.assertIn('platform first',s['ceo_inbox'][1]['body'])
+  self.assertIn('Sales',s['ceo_inbox'][1]['body'])
+  self.assertIn('Will review revised proposal',s['ceo_inbox'][0]['body'])
+ def test_actual_file_body_not_description(self):
+  self.post('toggle',running=True)
+  with patch.object(z,'ask',return_value={'summary':'File created','actions':[{'kind':'file','title':'example.txt','detail':'A description','body':'Actual contents: original text and a fully revised example.'}]}):z.work_step()
+  f=self.get()['files'][0]
+  self.assertIn('Actual contents',self.client.get('/api/file/'+str(f['id']),headers=self.h).text)
+  self.assertNotIn('A description',self.client.get('/api/file/'+str(f['id']),headers=self.h).text)
 if __name__=='__main__': unittest.main(verbosity=2)
