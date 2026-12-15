@@ -219,6 +219,50 @@ class TestZero(unittest.TestCase):
   page=self.client.get('/shop').text;self.assertIn('Original public copy',page);self.assertNotIn('<script>alert',page);self.assertNotIn('secret paid file',page)
   with z.db(True) as c:z.extension_action(c,'Sales',{'kind':'reprice','product_id':pid,'price_pence':600})
   self.assertNotIn('Original public copy',self.client.get('/shop').text)
+ def test_owner_product_revision_and_ownership(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   self.assertTrue(z.perform(c,'Sales',{'kind':'service_offer','title':'Edit offer','detail':'Old public copy','body':'Original usable service specification with clear deliverables and steps for the customer to understand before placing an order.','price_pence':500}))
+  product=self.get()['products'][0];pid=product['id'];path='product/'+str(pid)
+  qa=self.get()['quality'][0]
+  with patch.object(z,'ask',return_value={'accept':True,'feedback':'Reviewed original content'}):self.assertTrue(z.qa_step(qa['reviewer']))
+  self.post('store',enabled=True)
+  self.assertEqual(self.post(path,status='published',version=product['version'],checkout='https://buy.stripe.com/test_link',confirmed=True).status_code,200)
+  self.assertIn('Old public copy',self.client.get('/shop').text)
+  with z.db(True) as c:
+   self.assertFalse(z.perform(c,'CEO',{'kind':'edit_product','product_id':pid,'title':'Wrong owner','detail':'x','body':'y'}))
+   self.assertIn('belongs to Sales',z.setting(c,'product_feedback:CEO'))
+  data=dict(title=product['title'],description='Revised public copy',body='Revised original service specification with clear steps and a plain language explanation of how the service works.',price_pence=500,confirmed=True,version=product['version'])
+  self.assertEqual(self.client.post('/api/'+path+'/edit',json=data).status_code,401)
+  self.assertEqual(self.post(path+'/edit',**dict(data,version='stale')).status_code,409)
+  self.assertEqual(self.post(path+'/edit',**dict(data,confirmed=False)).status_code,400)
+  self.assertEqual(self.post(path+'/edit',**dict(data,description=product['description'],body=product['body'])).json(),{'ok':True,'unchanged':True})
+  self.assertEqual(self.get()['products'][0]['status'],'published')
+  result=self.post(path+'/edit',**data)
+  self.assertEqual(result.status_code,200,result.text)
+  after=self.get()['products'][0]
+  self.assertEqual((after['role'],after['status'],after['checkout'],after['revision']),('Sales','draft','',1))
+  self.assertEqual(after['description'],'Revised public copy')
+  self.assertFalse(after['qa_accepted'])
+  self.assertNotIn('Old public copy',self.client.get('/shop').text)
+  self.assertNotIn('Revised public copy',self.client.get('/shop').text)
+  self.assertEqual(self.post(path,status='published',version=after['version']).status_code,409)
+  qa2=next(x for x in self.get()['quality'] if x['id']==result.json()['qa_id'])
+  self.assertNotEqual(qa2['reviewer'],qa2['author'])
+  self.assertEqual(qa2['status'],'pending')
+  # Reverting to formerly accepted text must still create an independent revision.
+  self.assertEqual(self.post(path+'/edit',**dict(data,version=after['version'],description=product['description'],body=product['body'])).status_code,200)
+  final=self.get()['products'][0]
+  self.assertNotEqual(final['version'],product['version'])
+  self.assertFalse(final['qa_accepted'])
+  self.assertEqual(final['revision'],2)
+  with z.db(True) as c:
+   before=z.concrete_snapshot(c,'Sales');outcome=z.outcome_snapshot(c,'Sales')
+   self.assertTrue(z.perform(c,'Sales',{'kind':'edit_product','product_id':pid,'title':final['title'],'detail':'New genuine content','body':final['body']}))
+   self.assertNotEqual(before,z.concrete_snapshot(c,'Sales'))
+   self.assertNotEqual(outcome,z.outcome_snapshot(c,'Sales'))
+   self.assertIn('Saved actual shop product #',z.setting(c,'product_feedback:Sales'))
+  self.assertEqual(self.get()['products'][0]['revision'],3)
  def test_advisory_tool_visits(self):
   with z.db(True) as c:
    self.assertTrue(z.extension_action(c,'CEO',{'kind':'advice','title':'How to price?','detail':'We have no sales'}))
