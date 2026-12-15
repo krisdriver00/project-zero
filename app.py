@@ -1,4 +1,4 @@
-"""Project Zero v1.0.2. Existing database tables are migrated additively."""
+"""Project Zero v1.0.3. Existing database tables are migrated additively."""
 import os, json, time, threading, hmac, base64, re, sqlite3, urllib.request, urllib.parse, html, csv, io, secrets, hashlib
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -202,7 +202,7 @@ def provider_failure(provider,code,retry_after=0):
         setval(c,fk,failures)
         delay=min(1800,(300 if code==429 else 120)*2**min(failures-1,4))
         setval(c,ck,time.time()+max(delay,retry_after,1800 if not retryable else 0))
-        if not is_groq and not retryable: setval(c,'running','0')
+        if not is_groq and not retryable and not groq_enabled(): setval(c,'running','0')
     return ProviderError(provider,code,retryable)
 
 def provider_request(provider,req,structured):
@@ -255,7 +255,7 @@ def ask_groq(prompt,structured):
     # Conservative estimate, not the provider tokenizer. Never truncate instructions or artifacts.
     input_est=(len(prompt.encode('utf-8'))+2)//3+150
     output=min(2048,GROQ_TOKEN_MINUTE-input_est)
-    if output<1000: raise Stop('Groq safe prompt budget exceeded; waiting for Gemini')
+    if output<1000: raise Stop('Groq safe prompt budget exceeded')
     reserve_call(provider='groq',tokens=input_est+output)
     payload={'model':GROQ_MODEL,'messages':[{'role':'user','content':prompt}],
              'max_completion_tokens':output,'reasoning_effort':'low','temperature':0.4}
@@ -265,14 +265,27 @@ def ask_groq(prompt,structured):
     return provider_request('Groq',req,structured)
 
 def ask(prompt,structured=True,fallback_prompt=None):
+    if not groq_enabled():
+        return ask_gemini(prompt,structured)
+    primary_error=None
+    try:
+        return ask_groq(fallback_prompt if fallback_prompt is not None else prompt,structured)
+    except Stop as e:
+        if not str(e).startswith('Groq '): raise
+        primary_error=e
+    except ProviderError as e:
+        primary_error=e
+        with db(True) as c: log(c,'System',str(e)+'; checking Gemini backup.')
+    # Gemini remains optional and retains its prior cooldown & separate usage.
+    if not os.getenv('AI_KEY','').strip() or not os.getenv('AI_MODEL','').strip():
+        raise primary_error
     try:
         return ask_gemini(prompt,structured)
     except Stop as e:
-        if str(e)!='Gemini cooling down' or not groq_enabled(): raise
-    except ProviderError as e:
-        if not e.retryable or not groq_enabled(): raise
-        with db(True) as c: log(c,'System',str(e)+'; attempting enabled Groq backup.')
-    return ask_groq(fallback_prompt if fallback_prompt is not None else prompt,structured)
+        if str(e)=='Gemini cooling down':
+            if isinstance(primary_error,ProviderError): raise primary_error from None
+            raise Stop(str(primary_error)+'; Gemini backup cooling down') from None
+        raise
 
 def provider_status(c):
     now=time.time()
@@ -283,7 +296,7 @@ def provider_status(c):
     backup_ready=enabled and not groq and gd<GROQ_DAILY and gm<1 and gt<GROQ_TOKEN_DAILY-1000
     return {'gemini':{'cooldown':gem,'daily':max(0,d-gd),'model':os.getenv('AI_MODEL','')},
             'groq':{'enabled':enabled,'cooldown':groq,'daily':gd,'limit':GROQ_DAILY,'estimated_tokens':gt,'token_limit':GROQ_TOKEN_DAILY,'model':GROQ_MODEL},
-            'last':setting(c,'last_provider',''),'effective_cooldown':0 if backup_ready else min(gem,groq) if enabled and groq else gem}
+            'primary':'Groq' if enabled else 'Gemini','last':setting(c,'last_provider',''),'effective_cooldown':0 if backup_ready else min(gem,groq) if enabled and groq else gem}
 
 def clean(x,n=2000): return x.strip()[:n] if isinstance(x,str) else ''
 def propose(c,proposer,role,reason):

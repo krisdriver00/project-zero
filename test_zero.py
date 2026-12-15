@@ -357,25 +357,50 @@ class TestZero(unittest.TestCase):
    with z.db() as c: second=float(z.setting(c,'cooldown'))-z.time.time()
   self.assertTrue(115<first<=120)
   self.assertTrue(235<second<=240)
- def test_groq_fallback_preserves_gemini_cooldown(self):
+ def test_groq_is_primary_and_gemini_backup(self):
   import io,json
   self.post('toggle',running=True)
-  err=z.urllib.error.HTTPError('https://generativelanguage.googleapis.com/',503,'unavailable',None,None)
-  def reply():return io.BytesIO(json.dumps({'choices':[{'finish_reason':'stop','message':{'content':'{"summary":"ok"}'}}]}).encode())
-  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z.urllib.request,'urlopen',side_effect=[err,reply()]) as call:
-   self.assertEqual(z.ask('test'),{'summary':'ok'})
-   self.assertEqual(call.call_count,2)
-   req=call.call_args_list[1].args[0]
+  primary=io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
+  backup=io.BytesIO(b'{"candidates":[{"content":{"parts":[{"text":"{}"}]}}]}')
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z.urllib.request,'urlopen',side_effect=[primary,backup]) as call:
+   self.assertEqual(z.ask('test'),{})
+   self.assertEqual(call.call_count,1)
+   req=call.call_args.args[0]
    self.assertEqual(req.full_url,'https://api.groq.com/openai/v1/chat/completions')
    self.assertEqual(req.get_header('Authorization'),'Bearer mock-groq')
    self.assertEqual(json.loads(req.data)['model'],z.GROQ_MODEL)
    status=self.get()['providers']
+   self.assertEqual(status['primary'],'Groq')
    self.assertEqual(status['last'],'Groq')
-   self.assertGreater(status['gemini']['cooldown'],0)
    self.assertEqual(status['groq']['daily'],1)
+   self.assertEqual(z.ask('test'),{})
+   self.assertIn('generativelanguage.googleapis.com',call.call_args.args[0].full_url)
    self.assertEqual(self.get()['daily'],2)
-   with self.assertRaises(z.Stop):z.ask('test')
+ def test_groq_failure_then_gemini_backup(self):
+  import io
+  self.post('toggle',running=True)
+  err=z.urllib.error.HTTPError('https://api.groq.com/',503,'unavailable',None,None)
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z.urllib.request,'urlopen',side_effect=[err,io.BytesIO(b'{"candidates":[{"content":{"parts":[{"text":"{}"}]}}]}')]) as call:
+   self.assertEqual(z.ask('test'),{})
    self.assertEqual(call.call_count,2)
+   st=self.get()['providers']
+   self.assertGreater(st['groq']['cooldown'],0)
+   self.assertEqual(st['gemini']['cooldown'],0)
+   self.assertEqual(st['last'],'Gemini')
+ def test_primary_quota_allows_backup_but_total_limit_blocks_both(self):
+  import io
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   for i in range(z.GROQ_DAILY):
+    c.execute('INSERT INTO zero_groq_calls VALUES(?,?)',(z.time.time()-100,1000))
+    c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time()-100,))
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z.urllib.request,'urlopen',return_value=io.BytesIO(b'{"candidates":[{"content":{"parts":[{"text":"{}"}]}}]}')) as call:
+   self.assertEqual(z.ask('test'),{})
+   self.assertIn('generativelanguage.googleapis.com',call.call_args.args[0].full_url)
+   with z.db(True) as c:
+    for i in range(z.DAILY): c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time()-100,))
+   with self.assertRaises(z.Stop):z.ask('test')
+   self.assertEqual(call.call_count,1)
  def test_existing_gemini_cooldown_uses_backup(self):
   import io
   self.post('toggle',running=True)
