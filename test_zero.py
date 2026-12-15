@@ -16,6 +16,111 @@ class TestZero(unittest.TestCase):
  def tearDown(self): self.client.__exit__(None,None,None)
  def get(self): return self.client.get('/api/state',headers=self.h).json()
  def post(self,path,**data): return self.client.post('/api/'+path,json=data,headers=self.h)
+ def test_full_activity_history_and_migration(self):
+  with z.db(True) as c:
+   for n in range(125):z.log(c,'Research','old evidence '+str(n))
+   z.setval(c,'v10','0');z.setval(c,'auto','1')
+  z.init()
+  self.assertFalse(self.get()['auto'])
+  self.assertEqual(len(self.get()['logs']),30)
+  r=self.client.get('/api/history',headers=self.h).json()
+  ids=[x['id'] for x in r['entries']]
+  self.assertTrue(r['more'])
+  while r['more']:
+   r=self.client.get('/api/history',params={'before':ids[-1]},headers=self.h).json();ids.extend(x['id'] for x in r['entries'])
+  self.assertEqual(len(ids),len(set(ids)));self.assertGreaterEqual(len(ids),125)
+  result=self.client.get('/api/history',params={'query':'old evidence 0'},headers=self.h).json()
+  self.assertEqual(result['entries'][0]['body'],'old evidence 0')
+  self.assertEqual(self.client.get('/api/history').status_code,401)
+ def test_checked_knowledge_and_qa(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   fid=z.save_file(c,'Finance','fee.txt','Standard UK Stripe card fees are 1.4% + 20p.')
+   reviewer=z.one(c,"SELECT reviewer FROM zero_qa WHERE kind='file' AND artifact_id=?",(fid,))
+  with patch.object(z,'ask',side_effect=AssertionError('Known contradiction should be deterministic')):
+   self.assertTrue(z.qa_step(reviewer))
+  self.assertEqual(next(x for x in self.get()['quality'] if x['artifact_id']==fid)['status'],'revision required')
+  self.assertEqual(self.post('fact',key='new-fact',statement='Checked by owner',source='https://stripe.com/gb/pricing',confirmed=True).status_code,200)
+  self.assertEqual(self.post('fact',key='bad-fact',statement='bad',source='http://localhost',confirmed=True).status_code,400)
+ def test_scheduler_wait_and_wake(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   for r in z.ROLES:
+    for i in range(3):z.outcome_wait(c,r,False)
+   self.assertIsNone(z.select_ready(c))
+  with patch.object(z,'ask',side_effect=AssertionError('Should not use AI when everyone waiting')):
+   z.tick()
+  self.assertIn('Waiting for meaningful',self.get()['activity'][0]['detail'])
+  self.post('ceo',body='Please reassess')
+  with z.db() as c:self.assertTrue(z.work_ready(c,'CEO'))
+  self.post('wake')
+  self.assertEqual(self.get()['role_waits'],[])
+ def test_approval_supplement_does_not_open_duplicate(self):
+  with z.db(True) as c:
+   z.perform(c,'CEO',{'kind':'approval','title':'Payment','detail':'Original'})
+   a=z.one(c,'SELECT id FROM zero_approvals')
+   update={'kind':'approval_update','approval_id':a,'detail':'Official pricing source: https://stripe.com/gb/pricing'}
+   self.assertTrue(z.extension_action(c,'Finance',update))
+   self.assertFalse(z.extension_action(c,'Finance',update))
+  self.assertEqual(len(self.get()['approvals']),1)
+  self.assertEqual(len(self.get()['approval_updates']),1)
+ def test_owner_reviewed_public_guide(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   fid=z.save_file(c,'Marketing','public-guide.txt','Original practical guide: revise each sentence for clarity, preserving meaning.')
+   reviewer=z.one(c,"SELECT reviewer FROM zero_qa WHERE artifact_id=?",(fid,))
+   self.assertFalse(z.extension_action(c,'Marketing',{'kind':'guide','file_id':fid,'title':'Writing guide'}))
+  with patch.object(z,'ask',return_value={'accept':True,'feedback':'Usable original guide'}):z.qa_step(reviewer)
+  with z.db(True) as c:self.assertTrue(z.extension_action(c,'Marketing',{'kind':'guide','file_id':fid,'title':'Writing guide'}))
+  g=self.get()['guides'][0]
+  self.post('store',enabled=True)
+  self.assertNotIn('Original practical guide',self.client.get('/shop').text)
+  self.assertEqual(self.post('guide/'+str(g['id']),status='published',version='wrong',confirmed=True).status_code,409)
+  self.assertEqual(self.post('guide/'+str(g['id']),status='published',version=g['version'],confirmed=True).status_code,200)
+  self.assertIn('Original practical guide',self.client.get('/shop').text)
+  self.post('store',enabled=False)
+  self.assertNotIn('Original practical guide',self.client.get('/shop').text)
+ def test_independent_debate_and_task_dependencies(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:z.propose_strategy(c,'CEO','First sale','Choose channel','strategy')
+  with patch.object(z,'ask',return_value={'argument':'Independent risk A'}) as ai:z.town_step()
+  with patch.object(z,'ask',return_value={'argument':'Independent risk B'}) as ai:
+   z.town_step();self.assertNotIn('Independent risk A',ai.call_args.args[0])
+  with z.db(True) as c:
+   z.perform(c,'CEO',{'kind':'task','title':'First','detail':'First','assignee':'Sales'})
+   first=z.one(c,"SELECT id FROM zero_tasks WHERE title='First'")
+   z.perform(c,'CEO',{'kind':'task','title':'Second','detail':'Second','assignee':'Sales','priority':1,'due_days':2,'depends_on':first})
+   second=z.one(c,"SELECT id FROM zero_tasks WHERE title='Second'")
+   fid=z.save_file(c,'Sales','sample.txt','Sample content')
+   z.perform(c,'Sales',{'kind':'complete','task_id':second,'file_id':fid})
+   self.assertEqual(z.one(c,'SELECT status FROM zero_tasks WHERE id=?',(second,)),'open')
+ def test_bad_file_does_not_count_as_outcome(self):
+  with z.db(True) as c:
+   before=z.outcome_snapshot(c,'CEO');z.save_file(c,'CEO','another-report.txt','Another readiness document.')
+   self.assertEqual(before,z.outcome_snapshot(c,'CEO'))
+ def test_amendment_ballot_and_followup(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:z.propose_strategy(c,'CEO','First sale','Research permitted channels','strategy')
+  with patch.object(z,'ask',side_effect=[{'argument':'Risk review','amendment':'Measure enquiries first'}]+[{'argument':'Alternative'}]*6):
+   for _ in range(7):z.town_step()
+  with patch.object(z,'ask',return_value={'selected_role':'CEO'}):z.town_step()
+  with patch.object(z,'ask',return_value={'agree':True,'reason':'Measurable'}) as ai:
+   for _ in range(7):z.town_step()
+   self.assertIn('Measure enquiries first',ai.call_args.args[0])
+  s=self.get()
+  self.assertEqual(s['motions'][0]['status'],'passed')
+  self.assertIn('Measure enquiries first',s['tasks'][0]['detail'])
+  self.assertEqual(s['task_plan'][0]['priority'],1)
+ def test_fact_candidate_source_validation_and_owner_review(self):
+  with z.db(True) as c:
+   rid=z.one(c,"INSERT INTO zero_research(role,query,result) VALUES('Research','fees',?) RETURNING id",(z.json.dumps([{'source':'Tavily search','hits':[{'url':'https://stripe.com/gb/pricing','snippet':'Official pricing excerpt'}]}]),))
+   a={'kind':'fact_candidate','title':'fee-source','detail':'Verified only after owner review','research_id':rid,'source':'https://example.com/'}
+   self.assertFalse(z.extension_action(c,'Research',a))
+   a['source']='https://stripe.com/gb/pricing';self.assertTrue(z.extension_action(c,'Research',a))
+  s=self.get();candidate=s['fact_candidates'][0]
+  self.assertNotIn('fee-source',[f['key'] for f in s['facts']])
+  self.assertEqual(self.post('fact-candidate/'+str(candidate['id']),status='accepted',confirmed=True).status_code,200)
+  self.assertIn('fee-source',[f['key'] for f in self.get()['facts']])
  def test_auth_and_initial(self):
   self.assertEqual(self.client.get('/api/state').status_code,401)
   s=self.get(); self.assertEqual((s['balance'],s['revenue'],len(s['agents'])),(0,0,7));self.assertFalse(s['running'])
