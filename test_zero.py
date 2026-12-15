@@ -809,6 +809,37 @@ class TestZero(unittest.TestCase):
     for i in range(z.DAILY): c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time()-100,))
    with self.assertRaises(z.Stop):z.ask('test')
    self.assertEqual(call.call_count,1)
+ def test_configurable_ai_budget_preserves_usage_and_permissions(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   for i in range(10):c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time()-120-i,))
+  self.assertEqual(self.get()['limit'],500)
+  self.assertEqual(self.get()['providers']['gemini']['limit'],220)
+  self.assertEqual(self.client.post('/api/ai-budget',json={'limit':10}).status_code,401)
+  for invalid in (0,501,True,10.5):
+   self.assertEqual(self.post('ai-budget',limit=invalid).status_code,400)
+  self.post('auto',enabled=True)
+  self.assertEqual(self.post('ai-budget',limit=10).status_code,400)
+  self.post('auto',enabled=False)
+  self.assertEqual(self.post('ai-budget',limit=10).status_code,200)
+  with self.assertRaises(z.Stop):z.reserve_call()
+  self.assertEqual(self.get()['daily'],10)
+  z.init()
+  self.assertEqual(self.get()['limit'],10)
+  self.assertEqual(self.post('ai-budget',limit=500).status_code,200)
+  self.assertEqual(self.get()['daily'],10)
+  z.reserve_call()
+  self.assertEqual(self.get()['daily'],11)
+ def test_gemini_independent_budget_keeps_other_models_available(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   for i in range(z.GEMINI_DAILY):c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time()-120-i,))
+  with self.assertRaisesRegex(z.Stop,'Gemini local'):z.reserve_call()
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}):
+   z.reserve_call(provider='groq',tokens=300)
+  self.assertEqual(self.get()['providers']['gemini']['daily'],220)
+  self.assertEqual(self.get()['daily'],221)
+  with self.assertRaisesRegex(z.Stop,'Gemini local'):z.reserve_call()
  def test_existing_gemini_cooldown_uses_backup(self):
   import io
   self.post('toggle',running=True)

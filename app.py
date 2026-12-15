@@ -1,4 +1,4 @@
-"""Project Zero v1.2.2. Existing database tables are migrated additively."""
+"""Project Zero v1.2.3. Existing database tables are migrated additively."""
 import os, json, time, threading, hmac, base64, re, sqlite3, urllib.request, urllib.parse, html, csv, io, secrets, hashlib
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -10,7 +10,8 @@ ROLES = ['CEO','Finance','Research','Development','Marketing','Sales','Operation
 NAMES = ['Alex','Morgan','Sam','Riley','Jordan','Casey','Taylor']
 ROOT = Path(__file__).parent
 LOCK = threading.Lock()
-DAILY = 300
+DAILY = 500
+GEMINI_DAILY = 220 # Local ceiling, not a verified provider entitlement.
 MINUTE = 10
 INTERVAL = 20
 GROQ_DAILY = 80
@@ -166,6 +167,10 @@ def init():
             if setting(c,'provider_diagnostic:Groq','')=='Groq HTTP 400 — No recognised error detail supplied ['+GROQ_MODELS[2]+']':
                 setval(c,'groq_cooldown','0');setval(c,'groq_failures','0')
             log(c,'System','v1.2.2: Qwen structured output compatibility and model-specific bad-request isolation; quotas retained.')
+        if setting(c,'v123')!='1':
+            c.execute("INSERT INTO settings(key,value) VALUES('daily_budget',?) ON CONFLICT DO NOTHING",(str(DAILY),))
+            setval(c,'auto','0');setval(c,'v123','1')
+            log(c,'System','v1.2.3: configurable overall rolling budget (default 500); separate Gemini ceiling 220; all existing spend controls and quota records retained.')
         for role,name in zip(ROLES,NAMES):
             c.execute('INSERT INTO agents(role) VALUES(?) ON CONFLICT DO NOTHING',(role,))
             c.execute('INSERT INTO zero_profiles VALUES(?,?) ON CONFLICT DO NOTHING',(role,name))
@@ -236,12 +241,22 @@ def groq_result(c,model,ok):
         k=groq_key(model,'successes');setval(c,k,int(setting(c,k,'0'))+1)
         setval(c,groq_key(model,'failures'),'0');setval(c,groq_key(model,'cooldown'),'0')
 
+def daily_budget(c):
+    try:return max(1,min(DAILY,int(setting(c,'daily_budget',str(DAILY)))))
+    except (ValueError,TypeError):return DAILY
+
+def gemini_usage(c,now=None):
+    now=time.time() if now is None else now
+    d,_=usage(c,now);gd,_,_=groq_usage(c,now);od,_=openrouter_usage(c,now)
+    # Historical Gemini attempts were already included in the combined ledger.
+    return max(0,d-gd-od)
+
 def reserve_call(now=None,provider='gemini',tokens=0,model=GROQ_MODEL):
     now=time.time() if now is None else now
     with db(True) as c:
         if not active(c): raise Stop('Paused')
         daily,minute=usage(c,now)
-        if daily>=DAILY or minute>=MINUTE: raise Stop('Combined free-tier request budget reached')
+        if daily>=daily_budget(c) or minute>=MINUTE: raise Stop('Combined free-tier request budget reached')
         if provider=='groq':
             if not groq_enabled(): raise Stop('Groq not enabled')
             if model not in GROQ_MODELS:raise Stop('Groq model not on owner-confirmed free plan list')
@@ -266,7 +281,10 @@ def reserve_call(now=None,provider='gemini',tokens=0,model=GROQ_MODEL):
             if m>=1: raise Stop('OpenRouter local one-request-per-minute limit reached')
             c.execute('DELETE FROM zero_openrouter_calls WHERE ts<?',(now-172800,))
             c.execute('INSERT INTO zero_openrouter_calls VALUES(?)',(now,))
-        elif now<float(setting(c,'cooldown','0')): raise Stop('Gemini cooling down')
+        elif provider=='gemini':
+            if now<float(setting(c,'cooldown','0')): raise Stop('Gemini cooling down')
+            if gemini_usage(c,now)>=GEMINI_DAILY:raise Stop('Gemini local rolling daily request budget reached')
+        else:raise Stop('Unknown AI provider')
         c.execute('DELETE FROM zero_calls WHERE ts<?',(now-172800,))
         c.execute('INSERT INTO zero_calls VALUES(?)',(now,))
     return now
@@ -602,11 +620,11 @@ def provider_status(c):
     groq_ready=any(r['eligible'] for r in groq_models)
     backup_ready=enabled and not groq and groq_ready
     router_ready=router_enabled and not router_block and not router_wait and od<OPENROUTER_DAILY and om<1
-    gemini_ready=bool(os.getenv('AI_KEY') and os.getenv('AI_MODEL')) and not gem
+    gemini_ready=bool(os.getenv('AI_KEY') and os.getenv('AI_MODEL')) and not gem and max(0,d-gd-od)<GEMINI_DAILY
     recent=rows(c,'SELECT provider,task,COUNT(*) AS attempts,SUM(ok) AS successes FROM zero_provider_outcomes GROUP BY provider,task')
     remaining_wait=[v for v in (gem if os.getenv('AI_KEY') else 0,groq if enabled and groq_ready else 0,router_wait if router_enabled and not router_block and od<OPENROUTER_DAILY else 0) if v>0]
 
-    return {'gemini':{'cooldown':gem,'daily':max(0,d-gd-od),'model':os.getenv('AI_MODEL','')},
+    return {'gemini':{'cooldown':gem,'daily':max(0,d-gd-od),'limit':GEMINI_DAILY,'model':os.getenv('AI_MODEL','')},
             'groq':{'enabled':enabled,'cooldown':groq,'daily':gd,'limit':GROQ_DAILY*len(GROQ_MODELS),'estimated_tokens':gt,'actual_tokens':actual,'unverified_reserved_tokens':max(0,gt-actual),'token_limit':GROQ_TOKEN_DAILY*len(GROQ_MODELS),'model':setting(c,'last_model:Groq',GROQ_MODEL),'models':groq_models},
             'openrouter':{'enabled':router_enabled,'daily':od,'limit':OPENROUTER_DAILY,'cooldown':router_wait,'cost_blocked':router_block,'model':setting(c,'last_model:OpenRouter',OPENROUTER_MODELS[0]),'models':model_status,'next_model':next((r['model'] for r in model_status if not r['cooldown']),'')},
             'routing':'Task-based' if router_enabled else 'Groq/Gemini','reliability':recent,
@@ -1720,7 +1738,7 @@ def tick():
                     daily,minute=usage(c,now);od,om=openrouter_usage(c,now)
                     eligible=(active(c) and openrouter_enabled() and not one(c,'SELECT COUNT(*) FROM zero_orders')
                         and setting(c,'openrouter_cost_block')!='1' and now>=float(setting(c,'openrouter_cooldown','0'))
-                        and daily<DAILY and minute<MINUTE and od<OPENROUTER_DAILY and om<1 and any(not r['cooldown'] for r in router_model_status(c,now)))
+                        and daily<daily_budget(c) and minute<MINUTE and od<OPENROUTER_DAILY and om<1 and any(not r['cooldown'] for r in router_model_status(c,now)))
                     j=select_ready(c,defer_private=True) if eligible else None
                     if j is not None:setval(c,'cursor',j)
                 if j is not None:
@@ -1815,7 +1833,7 @@ def state():
         result['log_total']=one(c,'SELECT COUNT(*) FROM logs')
         result['order_events']=rows(c,'SELECT * FROM zero_order_events ORDER BY event_id DESC LIMIT 50')
         providers=provider_status(c)
-        result.update(turn_interval=INTERVAL,providers=providers,cooldown=providers['effective_cooldown'],objectives=objective_view(c),web=web_status(c),store_public=setting(c,'store_public')=='1',last_tick=float(setting(c,'last_tick','0')),balance=balance(c),revenue=one(c,'SELECT COALESCE(SUM(amount),0) FROM ledger WHERE amount>0'),running=active(c),auto=setting(c,'auto')=='1',daily=d,limit=DAILY,minute=m,minute_limit=MINUTE,busy=LOCK.locked(),reserve=int(setting(c,'reserve','0')),payment_connected=payment_connected(),configured=bool(os.getenv('AI_KEY') and os.getenv('AI_MODEL')))
+        result.update(turn_interval=INTERVAL,providers=providers,cooldown=providers['effective_cooldown'],objectives=objective_view(c),web=web_status(c),store_public=setting(c,'store_public')=='1',last_tick=float(setting(c,'last_tick','0')),balance=balance(c),revenue=one(c,'SELECT COALESCE(SUM(amount),0) FROM ledger WHERE amount>0'),running=active(c),auto=setting(c,'auto')=='1',daily=d,limit=daily_budget(c),max_daily_budget=DAILY,minute=m,minute_limit=MINUTE,busy=LOCK.locked(),reserve=int(setting(c,'reserve','0')),payment_connected=payment_connected(),configured=bool(os.getenv('AI_KEY') and os.getenv('AI_MODEL')))
     return jsonable_encoder(result)
 @app.get('/api/history')
 def history(before:int=0,query:str='',limit:int=50):
@@ -1879,6 +1897,17 @@ def toggle(data:dict):
 def auto(data:dict):
     with db(True) as c: setval(c,'auto','1' if data.get('enabled') is True else '0')
     return {'ok':True}
+@app.post('/api/ai-budget')
+def owner_ai_budget(data:dict):
+    cap=data.get('limit')
+    if type(cap)!=int or not 1<=cap<=DAILY:raise HTTPException(400,'Choose a whole number between 1 and '+str(DAILY))
+    with db(True) as c:
+        if setting(c,'auto')=='1':raise HTTPException(400,'Turn Auto off before changing the AI budget')
+        old=daily_budget(c)
+        setval(c,'daily_budget',cap)
+        if old!=cap:log(c,'Owner','Combined rolling AI budget changed from '+str(old)+' to '+str(cap)+'; existing usage retained.')
+    return {'ok':True,'limit':cap}
+
 @app.post('/api/provider-test')
 def provider_test(data:dict):
     provider=data.get('provider');requested_model=data.get('model')
