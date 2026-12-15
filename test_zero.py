@@ -476,6 +476,61 @@ class TestZero(unittest.TestCase):
    s=self.get()
    self.assertIn('not valid JSON',s['providers']['diagnostics']['OpenRouter']['last_error'])
    self.assertNotIn('sensitive-text',json.dumps(s))
+ def test_openrouter_rotates_only_after_scoped_failure_and_minute_limit(self):
+  import io,json
+  self.post('toggle',running=True)
+  error=z.urllib.error.HTTPError('https://openrouter.ai/api/v1/chat/completions',429,'limit',None,io.BytesIO(json.dumps({'error':{'message':'Provider returned error','metadata':{'raw':'Upstream rate limited'}}}).encode()))
+  env={'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or'}
+  with patch.dict(os.environ,env),patch.object(z,'provider_transport',side_effect=error) as call:
+   with self.assertRaises(z.ProviderError):z.ask_openrouter('public test',True)
+   self.assertEqual(json.loads(call.call_args.args[0].data)['model'],z.OPENROUTER_MODELS[0])
+   s=self.get()['providers']['openrouter']
+   self.assertEqual(s['cooldown'],0)
+   self.assertEqual(s['next_model'],z.OPENROUTER_MODELS[1])
+   first=next(r for r in s['models'] if r['model']==z.OPENROUTER_MODELS[0])
+   self.assertGreaterEqual(first['cooldown'],299)
+   self.assertEqual(first['attempts'],1)
+   with self.assertRaises(z.Stop):z.ask_openrouter('public test',True)
+   self.assertEqual(call.call_count,1)
+  with z.db(True) as c:
+   c.execute('UPDATE zero_openrouter_calls SET ts=ts-120')
+   c.execute('UPDATE zero_calls SET ts=ts-120')
+  result={'model':z.OPENROUTER_MODELS[1],'choices':[{'message':{'content':'{}'}}],'usage':{'cost':0}}
+  with patch.dict(os.environ,env),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(result).encode())) as call:
+   self.assertEqual(z.ask_openrouter('public test',True),{})
+   payload=json.loads(call.call_args.args[0].data)
+   self.assertEqual(payload['model'],z.OPENROUTER_MODELS[1])
+   self.assertEqual(payload['provider']['max_price'],{'prompt':0,'completion':0})
+   self.assertTrue(payload['provider']['zdr'])
+   self.assertEqual(payload['provider']['data_collection'],'deny')
+   s=self.get()['providers']['openrouter']
+   self.assertEqual(s['daily'],2)
+   self.assertEqual(next(r for r in s['models'] if r['model']==z.OPENROUTER_MODELS[1])['successes'],1)
+   self.assertGreater(next(r for r in s['models'] if r['model']==z.OPENROUTER_MODELS[0])['cooldown'],0)
+ def test_openrouter_ambiguous_limit_blocks_all_models(self):
+  import io,json
+  self.post('toggle',running=True)
+  error=z.urllib.error.HTTPError('https://openrouter.ai/api/v1/chat/completions',429,'limit',None,io.BytesIO(b'{"error":{"message":"Rate limit exceeded"}}'))
+  with patch.dict(os.environ,{'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or'}),patch.object(z,'provider_transport',side_effect=error) as call:
+   with self.assertRaises(z.ProviderError):z.ask_openrouter('public test',True)
+   self.assertGreaterEqual(self.get()['providers']['openrouter']['cooldown'],299)
+   with z.db(True) as c:
+    c.execute('UPDATE zero_openrouter_calls SET ts=ts-120')
+    c.execute('UPDATE zero_calls SET ts=ts-120')
+   with self.assertRaises(z.Stop):z.ask_openrouter('public test',True)
+   self.assertEqual(call.call_count,1)
+ def test_openrouter_all_models_cooling_or_paid_id_rejected(self):
+  self.post('toggle',running=True)
+  env={'ZERO_OPENROUTER_FREE':'1','OPENROUTER_API_KEY':'mock-or','OPENROUTER_FREE_MODELS':'paid/expensive,openrouter/free,other/example:free'}
+  with patch.dict(os.environ,env),patch.object(z,'provider_transport') as call:
+   self.assertNotIn('paid/expensive',z.router_models())
+   self.assertNotIn('openrouter/free',z.router_models())
+   self.assertIn('other/example:free',z.router_models())
+   with z.db(True) as c:
+    for model in z.router_models():z.setval(c,z.router_key(model,'cooldown'),z.time.time()+600)
+   self.assertGreaterEqual(self.get()['providers']['openrouter']['cooldown'],599)
+   with self.assertRaises(z.Stop):z.ask_openrouter('public test',True)
+   call.assert_not_called()
  def test_openrouter_free_route_and_accounting(self):
   import io,json
   self.post('toggle',running=True)
@@ -484,7 +539,7 @@ class TestZero(unittest.TestCase):
    self.assertEqual(z.ask('public brief',task='routine',openrouter_prompt='public brief'),{})
    req=call.call_args.args[0];payload=json.loads(req.data)
    self.assertEqual(req.full_url,'https://openrouter.ai/api/v1/chat/completions')
-   self.assertEqual(payload['model'],'openrouter/free')
+   self.assertEqual(payload['model'],z.OPENROUTER_MODELS[0])
    self.assertEqual(payload['provider']['max_price'],{'prompt':0,'completion':0})
    self.assertTrue(payload['provider']['zdr'])
    self.assertEqual(payload['provider']['data_collection'],'deny')

@@ -1,4 +1,4 @@
-"""Project Zero v1.1.3. Existing database tables are migrated additively."""
+"""Project Zero v1.1.4. Existing database tables are migrated additively."""
 import os, json, time, threading, hmac, base64, re, sqlite3, urllib.request, urllib.parse, html, csv, io, secrets, hashlib
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -17,7 +17,8 @@ GROQ_DAILY = 80
 GROQ_TOKEN_DAILY = 180000
 GROQ_TOKEN_MINUTE = 7500
 GROQ_MODEL = "openai/gpt-oss-120b"
-OPENROUTER_MODEL = "openrouter/free"
+OPENROUTER_MODEL = "openrouter/free" # Legacy response metadata only; no random-router requests.
+OPENROUTER_MODELS = ("meta/muse-ember-1.1:free", "nvidia/nemotron-3.5-lightning:free", "google/gemma-4-31b-it:free")
 OPENROUTER_DAILY = 40
 TEST_DB = os.getenv('ZERO_TEST_DB')
 TOKEN = os.getenv('OWNER_TOKEN','')
@@ -239,16 +240,46 @@ def settle_groq_usage(reservation,result):
         c.execute('INSERT INTO zero_groq_receipts VALUES(?,?,?)',(reservation,previous,total))
         c.execute('UPDATE zero_groq_calls SET tokens=? WHERE ts=?',(total,reservation))
 
-def provider_failure(provider,code,retry_after=0):
+def router_models():
+    # Fixed verified free variants, plus optional owner-configured explicit free IDs.
+    extra=os.getenv('OPENROUTER_FREE_MODELS','').split(',')
+    return list(dict.fromkeys(OPENROUTER_MODELS+tuple(x.strip() for x in extra[:8] if re.fullmatch(r'[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+:free',x.strip()))))
+
+def router_key(model,field):
+    return 'or_model:'+model+':'+field
+
+def router_model_status(c,now=None):
+    now=time.time() if now is None else now
+    state=[]
+    for i,model in enumerate(router_models()):
+        attempts=int(setting(c,router_key(model,'attempts'),'0'))
+        successes=int(setting(c,router_key(model,'successes'),'0'))
+        cooldown=max(0,int(float(setting(c,router_key(model,'cooldown'),'0'))-now+0.999))
+        # Modest prior preference for the previously successful Muse variant.
+        score=(successes+2)/(attempts+3)-0.04*i
+        state.append({'model':model,'attempts':attempts,'successes':successes,'cooldown':cooldown,'score':score})
+    return sorted(state,key=lambda r:r['score'],reverse=True)
+
+def router_result(c,model,ok):
+    if model not in router_models():return
+    k=router_key(model,'attempts');setval(c,k,int(setting(c,k,'0'))+1)
+    if ok:
+        k=router_key(model,'successes');setval(c,k,int(setting(c,k,'0'))+1)
+        setval(c,router_key(model,'failures'),'0')
+        setval(c,router_key(model,'cooldown'),'0')
+
+def provider_failure(provider,code,retry_after=0,route=None,model_scoped=False):
     prefix={'Groq':'groq_','OpenRouter':'openrouter_','Gemini':''}[provider]
     retryable=code in (408,429,500,502,503,504,'network failure','invalid response')
     with db(True) as c:
-        fk=prefix+'failures' if prefix else 'provider_failures'
-        ck=prefix+'cooldown'
+        if provider=='OpenRouter' and route:router_result(c,route,False)
+        scoped=provider=='OpenRouter' and route in router_models() and model_scoped and not retry_after
+        fk=router_key(route,'failures') if scoped else prefix+'failures' if prefix else 'provider_failures'
+        ck=router_key(route,'cooldown') if scoped else prefix+'cooldown'
         failures=int(setting(c,fk,'0'))+1
         setval(c,fk,failures)
         delay=min(1800,(300 if code==429 else 120)*2**min(failures-1,4))
-        setval(c,ck,time.time()+max(delay,retry_after,1800 if not retryable else 0))
+        setval(c,ck,max(float(setting(c,ck,'0')),time.time()+max(delay,retry_after,1800 if not retryable else 0)))
         if provider=='Gemini' and not retryable and not groq_enabled() and not openrouter_enabled(): setval(c,'running','0')
     return ProviderError(provider,code,retryable)
 
@@ -293,7 +324,7 @@ def provider_diagnostic(e):
 
     except (ValueError,TypeError,AttributeError,OSError): pass
     return ''
-def provider_request(provider,req,structured,reservation=None,probe=False):
+def provider_request(provider,req,structured,reservation=None,probe=False,route=None):
     try:
         with provider_transport(req,timeout=45) as r: result=json.load(r)
     except urllib.error.HTTPError as e:
@@ -302,14 +333,15 @@ def provider_request(provider,req,structured,reservation=None,probe=False):
         diagnostic=provider_diagnostic(e) or ('Rate limit returned; no specific cause supplied' if e.code==429 else 'No recognised error detail supplied')
         with db(True) as c:
             detail=provider+' HTTP '+str(e.code)+' — '+diagnostic
+            if route:detail+=' ['+route+']'
             if retry_after:detail+='; provider Retry-After: '+str(retry_after)+'s'
             setval(c,'provider_diagnostic:'+provider,detail)
             log(c,'System',detail)
-        raise provider_failure(provider,e.code,retry_after) from None
+        raise provider_failure(provider,e.code,retry_after,route=route,model_scoped=(e.code==404 or (e.code==429 and diagnostic=='Rate limit reported by an upstream model provider'))) from None
     except (urllib.error.URLError,TimeoutError,OSError):
-        raise provider_failure(provider,'network failure') from None
+        raise provider_failure(provider,'network failure',route=route) from None
     except (ValueError,TypeError):
-        raise provider_failure(provider,'invalid response') from None
+        raise provider_failure(provider,'invalid response',route=route) from None
     if provider=='Groq': settle_groq_usage(reservation,result)
     if provider=='OpenRouter':
         # The dedicated free router and zero-price filters are enforced before the call.
@@ -320,6 +352,7 @@ def provider_request(provider,req,structured,reservation=None,probe=False):
         if (not isinstance(model,str) or not (model.endswith(':free') or model==OPENROUTER_MODEL)
                 or type(cost) not in (int,float) or cost!=0):
             with db(True) as c:
+                if route:router_result(c,route,False)
                 setval(c,'openrouter_cost_block','1')
                 log(c,'System','OpenRouter paused: free-model or zero-cost response metadata could not be verified. Owner check required.')
             raise ProviderError('OpenRouter','cost/model verification failed',False)
@@ -355,10 +388,12 @@ def provider_request(provider,req,structured,reservation=None,probe=False):
     except (ValueError,TypeError,KeyError,IndexError,AttributeError):
         with db(True) as c:
             detail=provider+' invalid response — '+failure_detail
+            if route:detail+=' ['+route+']'
             setval(c,'provider_diagnostic:'+provider,detail)
             log(c,'System',detail)
-        raise provider_failure(provider,'invalid response') from None
+        raise provider_failure(provider,'invalid response',route=route,model_scoped=True) from None
     with db(True) as c:
+        if provider=='OpenRouter' and route:router_result(c,route,True)
         last=setting(c,'last_provider','')
         prefix={'Groq':'groq_','OpenRouter':'openrouter_','Gemini':''}[provider]
         setval(c,prefix+'failures' if prefix else 'provider_failures','0')
@@ -420,15 +455,18 @@ def ask_legacy(prompt,structured=True,fallback_prompt=None):
 def ask_openrouter(prompt,structured,probe=False):
     # Additional provider only gets bounded, eligible business context.
     if len(prompt.encode('utf-8'))>22000: raise Stop('OpenRouter safe prompt budget exceeded')
+    with db() as c:
+        model=next((r['model'] for r in router_model_status(c) if not r['cooldown']),None)
+    if not model:raise Stop('All OpenRouter free models cooling down')
     reserve_call(provider='openrouter')
-    payload={'model':OPENROUTER_MODEL,'messages':[{'role':'user','content':prompt}],
+    payload={'model':model,'messages':[{'role':'user','content':prompt}],
              'max_tokens':2048 if probe else 4096,'temperature':0.3,
              'provider':{'require_parameters':True,'data_collection':'deny','zdr':True,
                          'max_price':{'prompt':0,'completion':0}}}
     if structured: payload['response_format']={'type':'json_object'}
     req=urllib.request.Request('https://openrouter.ai/api/v1/chat/completions',
         data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+os.environ['OPENROUTER_API_KEY'].strip(),'Content-Type':'application/json'})
-    return provider_request('OpenRouter',req,structured,probe=probe)
+    return provider_request('OpenRouter',req,structured,probe=probe,route=model)
 
 def openrouter_safe_prompt(prompt):
     # Deny obvious sensitive material as a second check, not a complete PII detector.
@@ -492,7 +530,8 @@ def provider_status(c):
     groq=max(0,int(float(setting(c,'groq_cooldown','0'))-now+0.999))
     enabled=groq_enabled()
     actual=one(c,'SELECT COALESCE(SUM(actual),0) FROM zero_groq_receipts WHERE ts>?',(now-86400,))
-    router_wait=max(0,int(float(setting(c,'openrouter_cooldown','0'))-now+0.999))
+    model_status=router_model_status(c,now)
+    router_wait=max(max(0,int(float(setting(c,'openrouter_cooldown','0'))-now+0.999)),min((r['cooldown'] for r in model_status),default=0))
     router_enabled=openrouter_enabled()
     router_block=setting(c,'openrouter_cost_block')=='1'
     backup_ready=enabled and not groq and gd<GROQ_DAILY and gm<1 and gt<GROQ_TOKEN_DAILY-1000
@@ -503,7 +542,7 @@ def provider_status(c):
 
     return {'gemini':{'cooldown':gem,'daily':max(0,d-gd-od),'model':os.getenv('AI_MODEL','')},
             'groq':{'enabled':enabled,'cooldown':groq,'daily':gd,'limit':GROQ_DAILY,'estimated_tokens':gt,'actual_tokens':actual,'unverified_reserved_tokens':max(0,gt-actual),'token_limit':GROQ_TOKEN_DAILY,'model':GROQ_MODEL},
-            'openrouter':{'enabled':router_enabled,'daily':od,'limit':OPENROUTER_DAILY,'cooldown':router_wait,'cost_blocked':router_block,'model':setting(c,'last_model:OpenRouter',OPENROUTER_MODEL)},
+            'openrouter':{'enabled':router_enabled,'daily':od,'limit':OPENROUTER_DAILY,'cooldown':router_wait,'cost_blocked':router_block,'model':setting(c,'last_model:OpenRouter',OPENROUTER_MODELS[0]),'models':model_status,'next_model':next((r['model'] for r in model_status if not r['cooldown']),'')},
             'routing':'Task-based' if router_enabled else 'Groq/Gemini','reliability':recent,
             'diagnostics':{p:{'last_error':setting(c,'provider_diagnostic:'+p,''),'last_test':setting(c,'provider_probe:'+p,'')} for p in ('Gemini','Groq','OpenRouter')},
             'primary':'Groq' if enabled else 'Gemini','last':setting(c,'last_provider',''),'last_task':setting(c,'last_route_task',''),
@@ -1510,7 +1549,7 @@ def tick():
                     daily,minute=usage(c,now);od,om=openrouter_usage(c,now)
                     eligible=(active(c) and openrouter_enabled() and not one(c,'SELECT COUNT(*) FROM zero_orders')
                         and setting(c,'openrouter_cost_block')!='1' and now>=float(setting(c,'openrouter_cooldown','0'))
-                        and daily<DAILY and minute<MINUTE and od<OPENROUTER_DAILY and om<1)
+                        and daily<DAILY and minute<MINUTE and od<OPENROUTER_DAILY and om<1 and any(not r['cooldown'] for r in router_model_status(c,now)))
                     j=select_ready(c,defer_private=True) if eligible else None
                     if j is not None:setval(c,'cursor',j)
                 if j is not None:
