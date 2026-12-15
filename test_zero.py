@@ -381,6 +381,43 @@ class TestZero(unittest.TestCase):
    self.assertEqual(z.setting(c,'groq_cooldown'),'0')
    self.assertEqual(z.setting(c,'cooldown'),'9876')
    self.assertEqual(z.usage(c)[0],1)
+ def test_groq_actual_tokens_reconcile_and_old_reservations_retained(self):
+  import io,json
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   c.execute('INSERT INTO zero_groq_calls VALUES(?,?)',(z.time.time()-100,7500))
+   c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time()-100,))
+  result={'choices':[{'message':{'content':'{}'}}],'usage':{'total_tokens':500}}
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',return_value=io.BytesIO(json.dumps(result).encode())):
+   self.assertEqual(z.ask('hello'),{})
+   st=self.get()['providers']['groq']
+   self.assertEqual(st['estimated_tokens'],8000)
+   self.assertEqual(st['actual_tokens'],500)
+   self.assertEqual(st['unverified_reserved_tokens'],7500)
+ def test_missing_usage_keeps_conservative_charge(self):
+  import io
+  self.post('toggle',running=True)
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',return_value=io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')):
+   z.ask('test')
+   st=self.get()['providers']['groq']
+   self.assertGreater(st['unverified_reserved_tokens'],2000)
+   self.assertEqual(st['actual_tokens'],0)
+ def test_groq_receipt_idempotence(self):
+  self.post('toggle',running=True)
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}):
+   ts=z.reserve_call(provider='groq',tokens=5000)
+   z.settle_groq_usage(ts,{'usage':{'total_tokens':1300}})
+   z.settle_groq_usage(ts,{'usage':{'total_tokens':50}})
+   self.assertEqual(self.get()['providers']['groq']['estimated_tokens'],1300)
+ def test_tavily_httpx_stream_and_no_redirect(self):
+  import httpx
+  from contextlib import contextmanager
+  @contextmanager
+  def fake(*args,**kwargs): yield httpx.Response(200,content=b'{"results":[]}')
+  with patch.dict(os.environ,{'TAVILY_API_KEY':'mock'}),patch.object(httpx,'stream',side_effect=fake) as call:
+   self.assertEqual(z.web_call('search',{'query':'test'}),{'results':[]})
+   self.assertFalse(call.call_args.kwargs['follow_redirects'])
+   self.assertEqual(call.call_args.kwargs['headers']['Authorization'],'Bearer mock')
  def test_groq_is_primary_and_gemini_backup(self):
   import io,json
   self.post('toggle',running=True)

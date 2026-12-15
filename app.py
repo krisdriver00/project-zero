@@ -1,4 +1,4 @@
-"""Project Zero v1.0.4. Existing database tables are migrated additively."""
+"""Project Zero v1.0.5. Existing database tables are migrated additively."""
 import os, json, time, threading, hmac, base64, re, sqlite3, urllib.request, urllib.parse, html, csv, io, secrets, hashlib
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -13,8 +13,8 @@ LOCK = threading.Lock()
 DAILY = 300
 MINUTE = 10
 INTERVAL = 60
-GROQ_DAILY = 50
-GROQ_TOKEN_DAILY = 150000
+GROQ_DAILY = 80
+GROQ_TOKEN_DAILY = 180000
 GROQ_TOKEN_MINUTE = 7500
 GROQ_MODEL = "openai/gpt-oss-120b"
 TEST_DB = os.getenv('ZERO_TEST_DB')
@@ -82,6 +82,7 @@ def init():
       'zero_approvals':f'id {idtype},role TEXT,kind TEXT,detail TEXT,status TEXT,created {stamp}',
       'zero_calls':'ts DOUBLE PRECISION NOT NULL',
       'zero_groq_calls':'ts DOUBLE PRECISION NOT NULL,tokens INTEGER NOT NULL',
+      'zero_groq_receipts':'ts DOUBLE PRECISION PRIMARY KEY,reserved INTEGER NOT NULL,actual INTEGER NOT NULL',
       'zero_activity':'id INTEGER PRIMARY KEY,role TEXT,phase TEXT,detail TEXT,ts DOUBLE PRECISION',
       'zero_stripe_receipts':'provider_id TEXT PRIMARY KEY,net INTEGER NOT NULL,kind TEXT NOT NULL',
       'zero_payment_drafts':f'id {idtype},role TEXT,title TEXT,detail TEXT,price INTEGER,status TEXT,created {stamp}',
@@ -142,6 +143,9 @@ def init():
         if setting(c,'v104')!='1':
             # One-time retry after replacing the rejected HTTP client. Quota records unchanged.
             setval(c,'groq_cooldown','0');setval(c,'groq_failures','0');setval(c,'v104','1')
+        if setting(c,'v105')!='1':
+            # Retry web transport once after the client upgrade; preserve rolling usage.
+            setval(c,'web_cooldown','0');setval(c,'v105','1')
         for role,name in zip(ROLES,NAMES):
             c.execute('INSERT INTO agents(role) VALUES(?) ON CONFLICT DO NOTHING',(role,))
             c.execute('INSERT INTO zero_profiles VALUES(?,?) ON CONFLICT DO NOTHING',(role,name))
@@ -184,16 +188,35 @@ def reserve_call(now=None,provider='gemini',tokens=0):
         daily,minute=usage(c,now)
         if daily>=DAILY or minute>=MINUTE: raise Stop('Combined free-tier request budget reached')
         if provider=='groq':
-            if not groq_enabled(): raise Stop('Groq backup not enabled')
+            if not groq_enabled(): raise Stop('Groq not enabled')
             if now<float(setting(c,'groq_cooldown','0')): raise Stop('Groq cooling down')
             d,m,t=groq_usage(c,now)
-            if d>=GROQ_DAILY or m>=1 or tokens>GROQ_TOKEN_MINUTE or t+tokens>GROQ_TOKEN_DAILY:
-                raise Stop('Groq local request/token budget reached')
+            if d>=GROQ_DAILY: raise Stop('Groq rolling daily request limit reached')
+            if m>=1: raise Stop('Groq local one-request-per-minute limit reached')
+            if tokens>GROQ_TOKEN_MINUTE: raise Stop('Groq safe prompt token limit reached')
+            if t+tokens>GROQ_TOKEN_DAILY: raise Stop('Groq rolling daily token budget reached')
             c.execute('DELETE FROM zero_groq_calls WHERE ts<?',(now-172800,))
+            c.execute('DELETE FROM zero_groq_receipts WHERE ts<?',(now-172800,))
             c.execute('INSERT INTO zero_groq_calls VALUES(?,?)',(now,tokens))
         elif now<float(setting(c,'cooldown','0')): raise Stop('Gemini cooling down')
         c.execute('DELETE FROM zero_calls WHERE ts<?',(now-172800,))
         c.execute('INSERT INTO zero_calls VALUES(?)',(now,))
+    return now
+
+def settle_groq_usage(reservation,result):
+    # Successful API responses carry actual usage, even when the JSON answer is invalid.
+    # If usage is absent or malformed, retain the original conservative reservation.
+    if reservation is None or not isinstance(result,dict): return
+    usage_data=result.get('usage')
+    if not isinstance(usage_data,dict): return
+    total=usage_data.get('total_tokens')
+    if type(total) is not int or total<=0 or total>1000000: return
+    with db(True) as c:
+        if one(c,'SELECT COUNT(*) FROM zero_groq_receipts WHERE ts=?',(reservation,)): return
+        previous=one(c,'SELECT tokens FROM zero_groq_calls WHERE ts=?',(reservation,))
+        if previous is None: return
+        c.execute('INSERT INTO zero_groq_receipts VALUES(?,?,?)',(reservation,previous,total))
+        c.execute('UPDATE zero_groq_calls SET tokens=? WHERE ts=?',(total,reservation))
 
 def provider_failure(provider,code,retry_after=0):
     is_groq=provider=='Groq'
@@ -238,7 +261,7 @@ def provider_diagnostic(e):
         if e.code==403 and ('model' in str(err.get('message','')).lower() and 'blocked' in str(err.get('message','')).lower()): return 'Model blocked by account permissions'
     except (ValueError,TypeError,AttributeError,OSError): pass
     return ''
-def provider_request(provider,req,structured):
+def provider_request(provider,req,structured,reservation=None):
     try:
         with provider_transport(req,timeout=45) as r: result=json.load(r)
     except urllib.error.HTTPError as e:
@@ -252,6 +275,7 @@ def provider_request(provider,req,structured):
         raise provider_failure(provider,'network failure') from None
     except (ValueError,TypeError):
         raise provider_failure(provider,'invalid response') from None
+    if provider=='Groq': settle_groq_usage(reservation,result)
     try:
         if provider=='Gemini':
             parts=result.get('candidates',[{}])[0].get('content',{}).get('parts',[])
@@ -292,13 +316,13 @@ def ask_groq(prompt,structured):
     input_est=(len(prompt.encode('utf-8'))+2)//3+150
     output=min(2048,GROQ_TOKEN_MINUTE-input_est)
     if output<1000: raise Stop('Groq safe prompt budget exceeded')
-    reserve_call(provider='groq',tokens=input_est+output)
+    reservation=reserve_call(provider='groq',tokens=input_est+output)
     payload={'model':GROQ_MODEL,'messages':[{'role':'user','content':prompt}],
              'max_completion_tokens':output,'reasoning_effort':'low','temperature':0.4}
     if structured: payload['response_format']={'type':'json_object'}
     req=urllib.request.Request('https://api.groq.com/openai/v1/chat/completions',
         data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+os.environ['GROQ_API_KEY'].strip(),'Content-Type':'application/json'})
-    return provider_request('Groq',req,structured)
+    return provider_request('Groq',req,structured,reservation)
 
 def ask(prompt,structured=True,fallback_prompt=None):
     if not groq_enabled():
@@ -329,9 +353,10 @@ def provider_status(c):
     gem=max(0,int(float(setting(c,'cooldown','0'))-now+0.999))
     groq=max(0,int(float(setting(c,'groq_cooldown','0'))-now+0.999))
     enabled=groq_enabled()
+    actual=one(c,'SELECT COALESCE(SUM(actual),0) FROM zero_groq_receipts WHERE ts>?',(now-86400,))
     backup_ready=enabled and not groq and gd<GROQ_DAILY and gm<1 and gt<GROQ_TOKEN_DAILY-1000
     return {'gemini':{'cooldown':gem,'daily':max(0,d-gd),'model':os.getenv('AI_MODEL','')},
-            'groq':{'enabled':enabled,'cooldown':groq,'daily':gd,'limit':GROQ_DAILY,'estimated_tokens':gt,'token_limit':GROQ_TOKEN_DAILY,'model':GROQ_MODEL},
+            'groq':{'enabled':enabled,'cooldown':groq,'daily':gd,'limit':GROQ_DAILY,'estimated_tokens':gt,'actual_tokens':actual,'unverified_reserved_tokens':max(0,gt-actual),'token_limit':GROQ_TOKEN_DAILY,'model':GROQ_MODEL},
             'primary':'Groq' if enabled else 'Gemini','last':setting(c,'last_provider',''),'effective_cooldown':0 if backup_ready else min(gem,groq) if enabled and groq else gem}
 
 def clean(x,n=2000): return x.strip()[:n] if isinstance(x,str) else ''
@@ -466,14 +491,25 @@ def research_error(msg):
     return [{'source':'Web research','error':msg,'hits':[]}]
 def web_call(endpoint,payload):
     if endpoint not in ('search','extract'): raise ValueError('Unknown endpoint')
-    req=urllib.request.Request('https://api.tavily.com/'+endpoint,data=json.dumps(payload).encode(),
-        headers={'Authorization':'Bearer '+os.environ['TAVILY_API_KEY'].strip(),'Content-Type':'application/json'})
-    with urllib.request.build_opener(NoRedirect()).open(req,timeout=22) as r:
-        raw=r.read(1000001)
-        if len(raw)>1000000: raise ValueError('Oversized response')
-        data=json.loads(raw)
-        if not isinstance(data,dict): raise ValueError('Invalid response')
-        return data
+    import httpx
+    url='https://api.tavily.com/'+endpoint
+    try:
+        with httpx.stream('POST',url,json=payload,
+                          headers={'Authorization':'Bearer '+os.environ['TAVILY_API_KEY'].strip()},
+                          timeout=22,follow_redirects=False) as r:
+            raw=bytearray()
+            for chunk in r.iter_bytes():
+                raw.extend(chunk)
+                if len(raw)>1000000: raise ValueError('Oversized response')
+            if r.status_code!=200:
+                raise urllib.error.HTTPError(url,r.status_code,'Research provider error',
+                                             r.headers,io.BytesIO(raw[:4096]))
+    except httpx.RequestError:
+        raise urllib.error.URLError('Research transport unavailable') from None
+    data=json.loads(raw)
+    if not isinstance(data,dict): raise ValueError('Invalid response')
+    return data
+
 def research(role,kind,query):
     query=clean(query,1500 if kind=='read_page' else 180)
     if not query: return research_error('Empty input')
@@ -527,7 +563,8 @@ def research(role,kind,query):
         return research_error('Page could not be read; do not infer its contents.')
     except urllib.error.HTTPError as e:
         with db(True) as c: setval(c,'web_cooldown',time.time()+(3600 if e.code in (401,403,429,432,433) else 300))
-        return research_error('Provider HTTP '+str(e.code)+'; temporarily backed off. Check account or choose other work.')
+        diagnostic=provider_diagnostic(e)
+        return research_error('Provider HTTP '+str(e.code)+((' ('+diagnostic+')') if diagnostic else '')+'; temporarily backed off. Check account or choose other work.')
     except Exception:
         with db(True) as c: setval(c,'web_cooldown',time.time()+300)
         return research_error('Web provider unavailable or invalid response; try other work.')
@@ -1194,8 +1231,11 @@ def work_step():
         prefix=prompt[:-len(json.dumps(context,default=str,ensure_ascii=False))]
         compact=dict(context)
         for k in limits: compact[k]=list(context[k])
-        while len((prefix+json.dumps(compact,default=str,ensure_ascii=False)).encode('utf-8'))>17900:
-            candidates=[k for k in limits if len(compact[k])>1]
+        for k in ('approval_updates','public_guides','pending_quality'):
+            compact[k]=list(context[k][:2])
+        while len((prefix+json.dumps(compact,default=str,ensure_ascii=False)).encode('utf-8'))>15000:
+            candidates=[k for k in limits if len(compact[k])>1 and k not in ('orders','tasks','approvals','approval_history')]
+            if not candidates: candidates=[k for k in limits if len(compact[k])>1]
             if not candidates: break
             k=max(candidates,key=lambda k:len(json.dumps(compact[k],default=str)))
             compact[k].pop()
