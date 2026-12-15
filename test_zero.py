@@ -470,10 +470,40 @@ class TestZero(unittest.TestCase):
    payload=json.loads(call.call_args.args[0].data)
    self.assertEqual(payload['model'],z.GROQ_MODELS[2])
    self.assertEqual(payload['reasoning_effort'],'none')
+   self.assertEqual(payload['reasoning_format'],'hidden')
    self.assertEqual(payload['response_format'],{'type':'json_object'})
    self.assertEqual(self.get()['daily'],3)
    with self.assertRaises(z.Stop):z.ask_groq('hello',True,task='routine')
    self.assertEqual(call.call_count,2)
+ def test_qwen_bad_request_isolated_and_direct_probe(self):
+  import io,json
+  self.post('toggle',running=True)
+  err=z.urllib.error.HTTPError('https://api.groq.com/',400,'bad request',None,io.BytesIO(b'{"error":{"message":"reasoning_format not valid"}}'))
+  good=json.dumps({'choices':[{'message':{'content':json.dumps({'status':'working'})}}]}).encode()
+  env={'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}
+  with patch.dict(os.environ,env),patch.object(z,'provider_transport',side_effect=[err,io.BytesIO(good)]) as call:
+   r=self.post('provider-test',provider='Groq',model=z.GROQ_MODELS[2])
+   self.assertIn('400',r.json()['result'])
+   self.assertEqual(json.loads(call.call_args.args[0].data)['reasoning_format'],'hidden')
+   st=self.get()['providers']['groq']
+   self.assertEqual(st['cooldown'],0)
+   self.assertGreater(next(x['cooldown'] for x in st['models'] if x['model']==z.GROQ_MODELS[2]),0)
+   self.assertIn('Connection successful',self.post('provider-test',provider='Groq',model=z.GROQ_MODELS[1]).json()['result'])
+   self.assertEqual(json.loads(call.call_args.args[0].data)['model'],z.GROQ_MODELS[1])
+   self.assertEqual(self.post('provider-test',provider='Groq',model='not-allowed').status_code,400)
+ def test_qwen_migration_only_clears_known_bad_request(self):
+  with z.db(True) as c:
+   z.setval(c,'v122','0');z.setval(c,'groq_cooldown',z.time.time()+1500)
+   z.setval(c,'provider_diagnostic:Groq','Groq HTTP 400 — No recognised error detail supplied ['+z.GROQ_MODELS[2]+']')
+   c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time(),))
+  z.init()
+  with z.db(True) as c:
+   self.assertEqual(z.setting(c,'groq_cooldown'),'0')
+   self.assertEqual(z.usage(c)[0],1)
+   z.setval(c,'v122','0');z.setval(c,'groq_cooldown',z.time.time()+1500)
+   z.setval(c,'provider_diagnostic:Groq','Groq HTTP 429 — Rate limit reported')
+  z.init()
+  with z.db() as c:self.assertGreater(float(z.setting(c,'groq_cooldown')),z.time.time())
  def test_missing_usage_keeps_conservative_charge(self):
   import io
   self.post('toggle',running=True)

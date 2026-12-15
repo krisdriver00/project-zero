@@ -1,4 +1,4 @@
-"""Project Zero v1.2.1. Existing database tables are migrated additively."""
+"""Project Zero v1.2.2. Existing database tables are migrated additively."""
 import os, json, time, threading, hmac, base64, re, sqlite3, urllib.request, urllib.parse, html, csv, io, secrets, hashlib
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -160,6 +160,12 @@ def init():
         if setting(c,'v121')!='1':
             setval(c,'auto','0');setval(c,'v121','1')
             log(c,'System','v1.2.1: 20-second automatic turn interval; separate one-request-per-minute Groq model limits; existing rolling allowances retained.')
+        if setting(c,'v122')!='1':
+            setval(c,'auto','0');setval(c,'v122','1')
+            # Repair a known pre-fix bad request only; never clear rate limits or Retry-After.
+            if setting(c,'provider_diagnostic:Groq','')=='Groq HTTP 400 — No recognised error detail supplied ['+GROQ_MODELS[2]+']':
+                setval(c,'groq_cooldown','0');setval(c,'groq_failures','0')
+            log(c,'System','v1.2.2: Qwen structured output compatibility and model-specific bad-request isolation; quotas retained.')
         for role,name in zip(ROLES,NAMES):
             c.execute('INSERT INTO agents(role) VALUES(?) ON CONFLICT DO NOTHING',(role,))
             c.execute('INSERT INTO zero_profiles VALUES(?,?) ON CONFLICT DO NOTHING',(role,name))
@@ -361,6 +367,12 @@ def provider_diagnostic(e):
             if any(x in detail for x in ('free-models-per-min','requests per minute','per-minute','tokens per minute','per minute','tpm','rpm')):return 'Provider reports a per-minute request or token limit'
             if any(x in detail for x in ('upstream','provider returned error','provider rate limit')) or meta.get('provider_name'):return 'Rate limit reported by an upstream model provider'
             if any(x in detail for x in ('rate limit','rate-limit','too many requests','quota','resource_exhausted')):return 'Rate limit or quota reported; exact scope not supplied'
+        if e.code==400:
+            msg=str(err.get('message','')).lower()
+            if 'reasoning_format' in msg or 'reasoning format' in msg:return 'Reasoning output format rejected'
+            if 'reasoning_effort' in msg or 'reasoning effort' in msg:return 'Reasoning effort rejected'
+            if 'response_format' in msg or 'json mode' in msg:return 'Structured output format rejected'
+            if 'context length' in msg or 'context window' in msg:return 'Model context limit exceeded'
         if e.code==503:return 'Service unavailable; upstream capacity or outage is possible'
         if e.code==402:return 'Account or key credit limit reported'
 
@@ -379,7 +391,7 @@ def provider_request(provider,req,structured,reservation=None,probe=False,route=
             if retry_after:detail+='; provider Retry-After: '+str(retry_after)+'s'
             setval(c,'provider_diagnostic:'+provider,detail)
             log(c,'System',detail)
-        raise provider_failure(provider,e.code,retry_after,route=route,model_scoped=(e.code==404 or (provider=='OpenRouter' and e.code==429 and diagnostic=='Rate limit reported by an upstream model provider') or (provider=='Groq' and diagnostic in ('Model permission denied','Model blocked by account permissions')))) from None
+        raise provider_failure(provider,e.code,retry_after,route=route,model_scoped=(e.code==404 or (provider=='OpenRouter' and e.code==429 and diagnostic=='Rate limit reported by an upstream model provider') or (provider=='Groq' and (diagnostic in ('Model permission denied','Model blocked by account permissions') or (e.code==400 and diagnostic not in ('Invalid API key','Account API access restricted')))))) from None
     except (urllib.error.URLError,TimeoutError,OSError):
         raise provider_failure(provider,'network failure',route=route) from None
     except (ValueError,TypeError):
@@ -462,18 +474,20 @@ def ask_gemini(prompt,structured,probe=False):
     req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers={'x-goog-api-key':key,'Content-Type':'application/json'})
     return provider_request('Gemini',req,structured,probe=probe)
 
-def ask_groq(prompt,structured,probe=False,task='general'):
+def ask_groq(prompt,structured,probe=False,task='general',requested_model=None):
     # Conservative estimate, not the provider tokenizer. Never truncate instructions or artifacts.
     input_est=(len(prompt.encode('utf-8'))+2)//3+150
     output=min(2048,GROQ_TOKEN_MINUTE-input_est)
     if output<1000: raise Stop('Groq safe prompt budget exceeded')
     with db() as c:
-        model=next((r['model'] for r in groq_model_status(c,task=task,tokens=input_est+output) if r['eligible']),None)
+        model=next((r['model'] for r in groq_model_status(c,task=task,tokens=input_est+output) if r['eligible'] and (requested_model is None or requested_model==r['model'])),None)
     if not model:raise Stop('Groq all models waiting for rolling quotas or cooldown')
     reservation=reserve_call(provider='groq',tokens=input_est+output,model=model)
     payload={'model':model,'messages':[{'role':'user','content':prompt}],
              'max_completion_tokens':output,'reasoning_effort':'none' if model==GROQ_MODELS[2] and task in ('routine','quality') else 'low','temperature':0.4}
-    if structured: payload['response_format']={'type':'json_object'}
+    if structured:
+        payload['response_format']={'type':'json_object'}
+        if model==GROQ_MODELS[2]:payload['reasoning_format']='hidden'
     req=urllib.request.Request('https://api.groq.com/openai/v1/chat/completions',
         data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+os.environ['GROQ_API_KEY'].strip(),'Content-Type':'application/json'})
     return provider_request('Groq',req,structured,reservation,probe=probe,route=model)
@@ -1867,7 +1881,8 @@ def auto(data:dict):
     return {'ok':True}
 @app.post('/api/provider-test')
 def provider_test(data:dict):
-    provider=data.get('provider')
+    provider=data.get('provider');requested_model=data.get('model')
+    if requested_model is not None and (provider!='Groq' or requested_model not in GROQ_MODELS):raise HTTPException(400,'Unknown or unsupported test model')
     funcs={'Gemini':ask_gemini,'Groq':ask_groq,'OpenRouter':ask_openrouter}
     if not isinstance(provider,str) or provider not in funcs:raise HTTPException(400,'Unknown provider')
     if not LOCK.acquire(False):raise HTTPException(409,'Another AI operation is running')
@@ -1883,7 +1898,8 @@ def provider_test(data:dict):
             if provider=='Gemini' and not (os.getenv('AI_KEY','').strip() and os.getenv('AI_MODEL','').strip()):raise HTTPException(400,'Gemini is not configured')
         # No company context, no external actions, no fallback; normal provider and budget guards apply.
         try:
-            answer=funcs[provider]('Connection test only. Return exactly this JSON object: {"status":"working"}.',True,probe=True)
+            options={'requested_model':requested_model,'task':'routine'} if requested_model else {}
+            answer=funcs[provider]('Connection test only. Return exactly this JSON object: {"status":"working"}.',True,probe=True,**options)
             result='Connection successful; structured reply received' if answer.get('status')=='working' else 'Connection reached the model, but the expected test reply was not returned'
         except Stop as e:result='Test not sent: '+str(e)
         except ProviderError as e:
@@ -1893,7 +1909,7 @@ def provider_test(data:dict):
         except Exception as e:result='Test failed: '+type(e).__name__
         with db(True) as c:
             setval(c,'provider_probe:'+provider,result)
-            log(c,'System',provider+' connection test: '+result)
+            log(c,'System',provider+(' ['+requested_model+']' if requested_model else '')+' connection test: '+result)
         return {'ok':True,'result':result}
     finally:
         if guard is not None:guard.close()
