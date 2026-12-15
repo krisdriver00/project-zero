@@ -175,4 +175,66 @@ class TestZero(unittest.TestCase):
   self.assertFalse(self.get()['auto'])
   self.assertEqual(self.get()['balance'],1)
   self.assertEqual(self.get()['research'][0]['query'],'legacy')
+ def test_management_objectives_and_migration(self):
+  s=self.get()
+  self.assertEqual(len(s['objectives']),7)
+  self.assertEqual(s['revenue'],0)
+  with z.db(True) as c:
+   z.setval(c,'v07','0');z.setval(c,'auto','1')
+   c.execute("INSERT INTO zero_files(role,name,body) VALUES('CEO','old.txt','existing work')")
+  z.init();s=self.get()
+  self.assertFalse(s['auto']);self.assertEqual(len(s['objectives']),7)
+  self.assertEqual(s['files'][0]['name'],'old.txt')
+ def test_management_stops_coordination_loop(self):
+  self.post('toggle',running=True)
+  def turn(action):
+   with z.db(True) as c: z.setval(c,'cursor','0')
+   with patch.object(z,'ask',return_value={'summary':'Claimed external sale','actions':[action]}):
+    z.work_step()
+  for j in range(4):
+   turn({'kind':'message','assignee':'Sales','detail':'Proceed with outreach now '+str(j)})
+  s=self.get();o=next(x for x in s['objectives'] if x['role']=='CEO')
+  self.assertEqual((o['turns'],o['progress_turns'],o['streak']),(4,0,4))
+  self.assertEqual(len(s['work_reviews']),2)
+  self.assertEqual(s['advice'][0]['question'],'Management escalation: stalled objective')
+  self.assertLessEqual(len([m for m in s['logs'] if m['body'].startswith('To Sales:')]),2)
+  self.assertEqual(s['revenue'],0)
+  turn({'kind':'file','title':'new-guide.txt','detail':'Actual saved sample document'})
+  s=self.get();self.assertEqual(next(x for x in s['objectives'] if x['role']=='CEO')['streak'],0)
+  turn({'kind':'file','title':'new-guide-copy.txt','detail':'Actual saved sample document'})
+  self.assertEqual(len(self.get()['files']),1)
+ def test_management_research_gap_single_request(self):
+  self.post('toggle',running=True)
+  with patch.dict(os.environ,{'ZERO_RESEARCH_FREE':'0'}),patch.object(z,'ask',return_value={'summary':'No new work','actions':[]}):
+   for role in ('Research','Sales','Research'):
+    with z.db(True) as c:
+     roles=[r['role'] for r in z.rows(c,'SELECT role FROM agents ORDER BY role')]
+     z.setval(c,'cursor',roles.index(role))
+    z.work_step()
+  s=self.get();self.assertEqual(len(s['approvals']),1)
+  self.assertIn('Tavily',s['approvals'][0]['kind'])
+  self.assertEqual(next(x for x in s['objectives'] if x['role']=='Sales')['status'],'awaiting owner')
+  self.assertFalse(s['web']['connected'])
+  self.post('approval/'+str(s['approvals'][0]['id']),status='approved')
+  self.assertFalse(self.get()['web']['connected'])
+ def test_management_evidence_cannot_invent_records(self):
+  with z.db(True) as c:
+   self.assertFalse(z.objective_update(c,'Sales',{'evidence_kind':'file','evidence_id':999,'detail':'fake'}))
+   fid=z.one(c,"INSERT INTO zero_files(role,name,body) VALUES('Sales','offer.txt','sample') RETURNING id")
+   self.assertFalse(z.objective_update(c,'CEO',{'evidence_kind':'file','evidence_id':fid,'detail':'belongs to Sales'}))
+   self.assertTrue(z.objective_update(c,'Sales',{'evidence_kind':'file','evidence_id':fid,'detail':'Offer draft, next request permission'}))
+  s=self.get();self.assertEqual(next(x for x in s['objectives'] if x['role']=='Sales')['status'],'evidence submitted')
+  self.assertEqual(s['revenue'],0)
+ def test_provider_503_increasing_cooldowns(self):
+  self.post('toggle',running=True)
+  err=z.urllib.error.HTTPError('https://generativelanguage.googleapis.com/',503,'unavailable',None,None)
+  with patch.object(z.urllib.request,'urlopen',side_effect=err):
+   with self.assertRaises(RuntimeError):z.ask('test')
+   with z.db(True) as c:
+    first=float(z.setting(c,'cooldown'))-z.time.time()
+    z.setval(c,'cooldown','0')
+   with self.assertRaises(RuntimeError):z.ask('test')
+   with z.db() as c: second=float(z.setting(c,'cooldown'))-z.time.time()
+  self.assertTrue(115<first<=120)
+  self.assertTrue(235<second<=240)
 if __name__=='__main__': unittest.main(verbosity=2)
