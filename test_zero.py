@@ -316,13 +316,67 @@ class TestZero(unittest.TestCase):
   s=self.get();o=next(x for x in s['objectives'] if x['role']=='CEO')
   self.assertEqual((o['turns'],o['progress_turns'],o['streak']),(4,0,4))
   self.assertEqual(len(s['work_reviews']),2)
-  self.assertEqual(s['advice'][0]['question'],'Management escalation: stalled objective')
+  self.assertEqual(s['clinic_cases'][0]['status'],'trial')
+  self.assertEqual(s['clinic_cases'][0]['tries'],1)
   self.assertLessEqual(len([m for m in s['logs'] if m['body'].startswith('To Sales:')]),2)
   self.assertEqual(s['revenue'],0)
   turn({'kind':'file','title':'new-guide.txt','detail':'Actual saved sample document'})
   s=self.get();self.assertEqual(next(x for x in s['objectives'] if x['role']=='CEO')['streak'],0)
   turn({'kind':'file','title':'new-guide-copy.txt','detail':'Actual saved sample document'})
   self.assertEqual(len(self.get()['files']),1)
+ def test_clinic_trial_and_hold_no_extra_calls(self):
+  self.post('toggle',running=True)
+  result={'summary':'Repeated readiness claim','actions':[]}
+  with patch.object(z,'ask',return_value=result) as call:
+   for i in range(5):
+    with z.db(True) as c:z.setval(c,'cursor','0')
+    z.work_step()
+   self.assertEqual(call.call_count,5)
+   self.assertIn('clinic_correction',call.call_args.args[0])
+  case=self.get()['clinic_cases'][0]
+  self.assertEqual(case['status'],'blocked')
+  self.assertEqual(case['tries'],2)
+  with z.db() as c:self.assertFalse(z.work_ready(c,'CEO',now=z.time.time()+100000))
+  self.assertEqual(self.get()['revenue'],0)
+  self.post('ceo',body='Please assess a new offer')
+  with z.db() as c:self.assertTrue(z.work_ready(c,'CEO'))
+  self.post('wake')
+  self.assertEqual(self.get()['clinic_cases'][0]['status'],'reassess')
+ def test_clinic_recovery_requires_material_outcome(self):
+  with z.db(True) as c:
+   for i in range(3):
+    z.outcome_wait(c,'Sales',False);z.clinic_after_turn(c,'Sales',False,['fact_candidate'])
+   case=z.clinic_latest(c,'Sales')
+   self.assertIn('research_id',case['plan'])
+   self.assertEqual(case['status'],'trial')
+   z.clinic_after_turn(c,'Sales',False,[])
+   self.assertEqual(z.clinic_latest(c,'Sales')['tries'],1)
+   z.clinic_after_turn(c,'Sales',True,[])
+   self.assertEqual(z.clinic_latest(c,'Sales')['status'],'recovered')
+   self.assertEqual(z.one(c,'SELECT COUNT(*) FROM zero_clinic_cases'),1)
+ def test_clinic_wait_and_migration_preserve_data(self):
+  with z.db(True) as c:
+   z.setval(c,'v120','0');z.setval(c,'auto','1')
+   z.setval(c,'outcome_streak:Sales','2')
+   z.outcome_wait(c,'Sales',False,True)
+   z.clinic_after_turn(c,'Sales',False,[],True)
+   z.log(c,'Sales','Existing history')
+   c.execute('INSERT INTO zero_calls VALUES(?)',(z.time.time(),))
+  z.init()
+  self.assertFalse(self.get()['auto'])
+  self.assertEqual(self.get()['daily'],1)
+  self.assertEqual(self.get()['clinic_cases'][0]['status'],'blocked')
+  self.assertEqual(self.get()['clinic_cases'][0]['tries'],0)
+  self.assertTrue(any('Existing history' in x['body'] for x in self.get()['logs']))
+ def test_stripe_duplicate_guard_allows_separate_request(self):
+  with z.db(True) as c:
+   z.perform(c,'Sales',{'kind':'approval','title':'Stripe payment link and outreach','detail':'£5.00 Digital Text Optimization on LinkedIn'})
+   dedicated={'kind':'approval','title':'Stripe payment link','detail':'£5.00 Digital Text Optimization service'}
+   self.assertFalse(z.duplicate_stripe_approval(c,dedicated))
+   z.perform(c,'Finance',dedicated)
+   self.assertTrue(z.duplicate_stripe_approval(c,dedicated))
+   self.assertTrue(z.duplicate_stripe_approval(c,{'kind':'approval','title':'Stripe checkout link and outreach','detail':'500 pence Digital Text Optimization on LinkedIn'}))
+   self.assertFalse(z.duplicate_stripe_approval(c,{'kind':'approval','title':'Stripe payment link','detail':'£15.00 other product'}))
  def test_management_research_gap_single_request(self):
   self.post('toggle',running=True)
   with patch.dict(os.environ,{'ZERO_RESEARCH_FREE':'0'}),patch.object(z,'ask',return_value={'summary':'No new work','actions':[]}):
@@ -412,20 +466,14 @@ class TestZero(unittest.TestCase):
    self.assertEqual(by_model[z.GROQ_MODELS[1]]['tokens'],200)
    self.assertEqual(by_model[z.GROQ_MODELS[2]]['tokens'],0)
    self.assertEqual(self.get()['daily'],2)
-   with self.assertRaises(z.Stop):z.ask_groq('hello',True,task='routine')
-   self.assertEqual(call.call_count,1)
-   with z.db(True) as c:
-    # Age reservations without changing their model attribution.
-    ts=z.time.time()-240
-    c.execute('UPDATE zero_groq_routes SET ts=? WHERE model=?',(ts,z.GROQ_MODELS[1]))
-    c.execute('UPDATE zero_groq_calls SET ts=?,tokens=? WHERE tokens=200',(ts,z.GROQ_TOKEN_DAILY))
-    c.execute('UPDATE zero_calls SET ts=ts-120')
    self.assertEqual(z.ask_groq('hello',True,task='routine'),{})
    payload=json.loads(call.call_args.args[0].data)
    self.assertEqual(payload['model'],z.GROQ_MODELS[2])
    self.assertEqual(payload['reasoning_effort'],'none')
    self.assertEqual(payload['response_format'],{'type':'json_object'})
    self.assertEqual(self.get()['daily'],3)
+   with self.assertRaises(z.Stop):z.ask_groq('hello',True,task='routine')
+   self.assertEqual(call.call_count,2)
  def test_missing_usage_keeps_conservative_charge(self):
   import io
   self.post('toggle',running=True)
@@ -685,22 +733,24 @@ class TestZero(unittest.TestCase):
  def test_groq_is_primary_and_gemini_backup(self):
   import io,json
   self.post('toggle',running=True)
-  primary=io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
+  primary=lambda:io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
   backup=io.BytesIO(b'{"candidates":[{"content":{"parts":[{"text":"{}"}]}}]}')
-  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',side_effect=[primary,backup]) as call:
-   self.assertEqual(z.ask('test'),{})
-   self.assertEqual(call.call_count,1)
-   req=call.call_args.args[0]
-   self.assertEqual(req.full_url,'https://api.groq.com/openai/v1/chat/completions')
-   self.assertEqual(req.get_header('Authorization'),'Bearer mock-groq')
-   self.assertEqual(json.loads(req.data)['model'],z.GROQ_MODEL)
+  with patch.dict(os.environ,{'ZERO_GROQ_FREE':'1','GROQ_API_KEY':'mock-groq'}),patch.object(z,'provider_transport',side_effect=[primary(),primary(),primary(),backup]) as call:
+   for i in range(3):
+    self.assertEqual(z.ask('test'),{})
+    req=call.call_args.args[0]
+    self.assertEqual(req.full_url,'https://api.groq.com/openai/v1/chat/completions')
+    self.assertEqual(req.get_header('Authorization'),'Bearer mock-groq')
+    self.assertEqual(json.loads(req.data)['model'],z.GROQ_MODELS[i])
    status=self.get()['providers']
    self.assertEqual(status['primary'],'Groq')
    self.assertEqual(status['last'],'Groq')
-   self.assertEqual(status['groq']['daily'],1)
+   self.assertEqual(status['groq']['daily'],3)
+   self.assertTrue(all(x['minute_busy'] for x in status['groq']['models']))
    self.assertEqual(z.ask('test'),{})
    self.assertIn('generativelanguage.googleapis.com',call.call_args.args[0].full_url)
-   self.assertEqual(self.get()['daily'],2)
+   self.assertEqual(self.get()['daily'],4)
+   self.assertEqual(self.get()['turn_interval'],20)
  def test_groq_failure_then_gemini_backup(self):
   import io
   self.post('toggle',running=True)
