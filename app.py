@@ -1,4 +1,4 @@
-"""Project Zero v1.0. Existing database tables are migrated additively."""
+"""Project Zero v1.0.1. Existing database tables are migrated additively."""
 import os, json, time, threading, hmac, base64, re, sqlite3, urllib.request, urllib.parse, html, csv, io, secrets, hashlib
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -16,6 +16,10 @@ INTERVAL = 60
 TEST_DB = os.getenv('ZERO_TEST_DB')
 TOKEN = os.getenv('OWNER_TOKEN','')
 
+def postgres_sql(query):
+    """Translate our SQLite-style binds and escape literal percent signs for psycopg."""
+    return query.replace('%','%%').replace('?', '%s')
+
 @contextmanager
 def db(write=False):
     if TEST_DB:
@@ -27,7 +31,7 @@ def db(write=False):
         c=psycopg.connect(os.environ['DATABASE_URL'], sslmode='require',row_factory=dict_row,connect_timeout=10)
     class DB:
         def execute(self,q,args=()):
-            return c.execute(q if TEST_DB else q.replace('?', '%s'),args)
+            return c.execute(q if TEST_DB else postgres_sql(q),args)
     try:
         d=DB()
         if write and not TEST_DB: d.execute('SELECT pg_advisory_xact_lock(724013)')
@@ -933,7 +937,7 @@ def outcome_snapshot(c,role):
       ("SELECT id,status FROM zero_approvals ORDER BY id DESC LIMIT 100",()),
       ("SELECT id,status FROM zero_tasks WHERE role=? AND status='done' ORDER BY id DESC LIMIT 100",(role,)),
       ("SELECT id,status FROM zero_advice WHERE role=? ORDER BY id DESC LIMIT 100",(role,)),
-      ("SELECT id FROM zero_research WHERE role=? AND result NOT LIKE '%error%' ORDER BY id DESC LIMIT 50",(role,))]
+      ("SELECT id FROM zero_research WHERE role=? AND result NOT LIKE ? ORDER BY id DESC LIMIT 50",(role,'%"error"%'))]
     return tuple(tuple(tuple(str(v) for v in r.values()) for r in rows(c,q,args)) for q,args in queries)
 
 def wake_signature(c,role):
@@ -1137,6 +1141,8 @@ def tick():
         with db(True) as c: activity(c,'','idle',str(e))
     except Exception as e:
         msg=str(e) if isinstance(e,RuntimeError) and str(e).startswith('Gemini HTTP ') else type(e).__name__
+        sqlstate=getattr(e,'sqlstate',None)
+        if isinstance(sqlstate,str) and re.fullmatch(r'[A-Z0-9]{5}',sqlstate):msg+=' (database SQLSTATE '+sqlstate+')'
         with db(True) as c: log(c,'System','Turn failed: '+msg);activity(c,'','idle','Turn failed: '+msg)
     finally:
         if guard is not None: guard.close()

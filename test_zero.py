@@ -16,6 +16,14 @@ class TestZero(unittest.TestCase):
  def tearDown(self): self.client.__exit__(None,None,None)
  def get(self): return self.client.get('/api/state',headers=self.h).json()
  def post(self,path,**data): return self.client.post('/api/'+path,json=data,headers=self.h)
+ def test_postgres_percent_placeholders(self):
+  self.assertEqual(z.postgres_sql("SELECT * FROM t WHERE role=? AND result NOT LIKE '%error%'"),"SELECT * FROM t WHERE role=%s AND result NOT LIKE '%%error%%'")
+  self.assertEqual(z.postgres_sql("SELECT * FROM t WHERE role=? AND result NOT LIKE ?"),"SELECT * FROM t WHERE role=%s AND result NOT LIKE %s")
+  with z.db(True) as c:
+   c.execute("INSERT INTO zero_research(role,query,result) VALUES(?,?,?)",('CEO','valid','[{"hits":[{"snippet":"error handling"}]}]'))
+   c.execute("INSERT INTO zero_research(role,query,result) VALUES(?,?,?)",('CEO','failed','[{"error":"unavailable"}]'))
+   snapshot=z.outcome_snapshot(c,'CEO')
+   self.assertEqual(len(snapshot[-1]),1)
  def test_full_activity_history_and_migration(self):
   with z.db(True) as c:
    for n in range(125):z.log(c,'Research','old evidence '+str(n))
