@@ -14,7 +14,7 @@ class TestZero(unittest.TestCase):
   self.client=TestClient(z.app);self.client.__enter__()
   self.h={'Authorization':'Basic YWRtaW46dGVzdC1vbmx5','X-Zero':'1'}
   # Legacy contract tests exercise the previous scheduler explicitly; focused tests enable the new mode.
-  with z.db(True) as c:z.setval(c,'focus_mode','0')
+  with z.db(True) as c:z.setval(c,'focus_mode','0');z.setval(c,'lean_mode','0')
  def tearDown(self): self.client.__exit__(None,None,None)
  def get(self): return self.client.get('/api/state',headers=self.h).json()
  def post(self,path,**data): return self.client.post('/api/'+path,json=data,headers=self.h)
@@ -426,6 +426,71 @@ class TestZero(unittest.TestCase):
    self.assertIsNone(z.select_ready(c))
    self.assertTrue(z.perform(c,'CEO',{'kind':'park_task','task_id':z.focus_tasks(c,'Sales')[0]['id']}))
    self.assertEqual(z.focus_tasks(c,'Sales'),[])
+ def test_lean_migrates_active_assignment_without_deleting_residents(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   z.setval(c,'focus_mode','1')
+   self.assertTrue(z.perform(c,'CEO',{'kind':'task','assignee':'Marketing','title':'Find real buyers','detail':'Specific channel'}))
+   old=z.focus_tasks(c,'Marketing')[0]['id']
+   z.setval(c,'lean_mode','1');z.activate_lean_pilot(c)
+   self.assertEqual(z.focus_tasks(c,'Sales')[0]['id'],old)
+   self.assertEqual(len(z.rows(c,'SELECT role FROM agents')),7)
+   self.assertFalse(z.focus_worker_ready(c,'Marketing'))
+   self.assertFalse(z.perform(c,'CEO',{'kind':'task','assignee':'Marketing','title':'Wrong role','detail':'Not active'}))
+   self.assertFalse(z.perform(c,'Sales',{'kind':'assign_product','product_id':1,'assignee':'Development','detail':'Unauthorized'}))
+  self.assertEqual(next(r for r in self.get()['focus']['roles'] if r['role']=='Marketing')['status'],'reserve')
+ def test_lean_product_worker_cannot_select_another_action_or_record(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   z.setval(c,'focus_mode','1')
+   z.perform(c,'CEO',{'kind':'service_offer','title':'Old offer','detail':'Old public description','body':'Original service description with all the necessary details for customers to understand the delivery and overall scope.','price_pence':500})
+   pid=z.one(c,'SELECT id FROM zero_products')
+   z.perform(c,'CEO',{'kind':'assign_product','product_id':pid,'assignee':'Development','detail':'Revise the copy to remove internal fees.'})
+   z.setval(c,'lean_mode','1');z.activate_lean_pilot(c);z.setval(c,'focus_ceo_seen',z.focus_ceo_signature(c))
+  with patch.object(z,'ask_task',return_value={'title':'Clear editing service','description':'Updated customer-facing copy','body':'A complete editing service description with original examples, an honest AI disclosure, a clear word count and delivery time.','actions':[{'kind':'assign_product','product_id':999,'assignee':'CEO'}]}) as call:
+   z.tick()
+   self.assertIn('Rewrite the actual assigned product',call.call_args.args[0])
+   self.assertNotIn('Available actions:',call.call_args.args[0])
+  p=self.get()['products'][0];self.assertEqual((p['id'],p['role'],p['revision'],p['status']),(pid,'Development',1,'draft'))
+  self.assertFalse(p['qa_accepted'])
+  self.assertEqual(p['description'],'Updated customer-facing copy')
+  with z.db() as c:self.assertFalse(z.focus_worker_ready(c,'Development'))
+  qa=next(q for q in self.get()['quality'] if q['status']=='pending' and q['kind']=='product')
+  self.assertNotEqual(qa['reviewer'],'Development')
+  with patch.object(z,'ask_task',return_value={'accept':True,'feedback':'Reviewed actual revised content.'}):self.assertTrue(z.qa_step(qa['reviewer']))
+  self.assertEqual(self.post('product/'+str(pid),status='published',version=p['version']).status_code,200)
+ def test_lean_sales_single_deliverable_automatically_completes_only_assigned_task(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:
+   z.setval(c,'focus_mode','1');z.setval(c,'lean_mode','1')
+   z.perform(c,'CEO',{'kind':'task','assignee':'Sales','title':'Find concrete route','detail':'Identify actual next step.'})
+   tid=z.focus_tasks(c,'Sales')[0]['id'];z.setval(c,'focus_ceo_seen',z.focus_ceo_signature(c))
+  with patch.object(z,'ask_task',return_value={'deliverable':'Specific customer acquisition asset: a short original proofreading checklist for customers who find the storefront. Next step: review the actual published listing and obtain an approved posting channel.'}) as call:
+   z.tick()
+   self.assertIn('Execute the one assigned commercial task',call.call_args.args[0])
+  with z.db() as c:
+   self.assertEqual(z.one(c,'SELECT status FROM zero_tasks WHERE id=?',(tid,)),'done')
+   self.assertFalse(z.focus_worker_ready(c,'Sales'))
+   self.assertTrue(z.work_ready(c,'CEO'))
+   self.assertEqual(z.one(c,"SELECT COUNT(*) FROM zero_qa WHERE kind='file'"),0)
+ def test_lean_ceo_explanation_retained_and_actions_separate(self):
+  self.post('toggle',running=True)
+  with z.db(True) as c:z.setval(c,'focus_mode','1');z.setval(c,'lean_mode','1')
+  self.post('ceo',body='Why no revenue? Please explain.')
+  with patch.object(z,'ask_task',return_value={'owner_reply':'We have no approved acquisition route and no paid orders.','actions':[{'kind':'edit_product','product_id':999}]}):
+   z.work_step()
+  reply=self.get()['ceo_inbox'][0]['response']
+  self.assertIn('We have no approved acquisition route',reply)
+  self.assertIn('unverified narrative',reply)
+  self.assertIn('Action not completed',reply)
+  self.assertIn('System-confirmed action results',reply)
+ def test_lean_pilot_reversible_owner_setting(self):
+  with z.db(True) as c:z.setval(c,'focus_mode','1');z.setval(c,'lean_mode','1')
+  self.assertEqual(self.client.post('/api/lean-pilot',json={'enabled':False}).status_code,401)
+  self.assertEqual(self.post('lean-pilot',enabled=False).status_code,200)
+  self.assertFalse(self.get()['focus']['lean'])
+  self.assertEqual(self.post('lean-pilot',enabled=True).status_code,200)
+  self.assertTrue(self.get()['focus']['lean'])
  def test_advisory_tool_visits(self):
   with z.db(True) as c:
    self.assertTrue(z.extension_action(c,'CEO',{'kind':'advice','title':'How to price?','detail':'We have no sales'}))
