@@ -119,4 +119,60 @@ class TestZero(unittest.TestCase):
    z.propose(c,'CEO','Existing motion','Old motion')
   z.init()
   self.assertEqual(self.get()['balance'],25);self.assertEqual(self.get()['motions'][0]['role'],'Existing motion')
+ def test_web_needs_owner_and_deduplicates_request(self):
+  self.post('toggle',running=True)
+  with patch.dict(os.environ,{'ZERO_RESEARCH_FREE':'0','TAVILY_API_KEY':'mock'}),patch.object(z,'web_call') as call:
+   for role in ['Sales','Marketing']: z.research(role,'research','UK freelance services')
+   call.assert_not_called()
+   self.assertEqual(len(self.get()['approvals']),1)
+   self.assertFalse(self.get()['web']['connected'])
+ def test_search_extract_evidence_and_limits(self):
+  self.post('toggle',running=True)
+  url='https://www.gov.uk/example'
+  data={'results':[{'title':'Useful page','url':url,'content':'Observed evidence'},{'url':'http://127.0.0.1/','content':'blocked'}]}
+  with patch.dict(os.environ,{'ZERO_RESEARCH_FREE':'1','TAVILY_API_KEY':'mock'}):
+   with patch.object(z,'web_call',return_value=data) as call:
+    with patch.object(z,'ask',return_value={'summary':'Searching','actions':[{'kind':'research','title':'UK freelance services'}]}):
+     z.work_step()
+    self.assertEqual(call.call_count,1)
+    self.assertEqual(call.call_args.args[1]['search_depth'],'basic')
+    self.assertFalse(call.call_args.args[1]['auto_parameters'])
+    self.assertIn('Duplicate',z.research('Sales','research','UK FREELANCE SERVICES!')[0]['error'])
+    self.assertIn('first',z.research('Sales','read_page','https://unseen.co.uk/a')[0]['error'])
+    self.assertEqual(call.call_count,1)
+   with patch.object(z,'web_call',return_value={'results':[{'url':url,'raw_content':'Source excerpt'}]}) as call:
+    out=z.research('Sales','read_page',url)
+    self.assertEqual(out[0]['hits'][0]['snippet'],'Source excerpt')
+    self.assertEqual(call.call_args.args[0],'extract')
+   rid=self.get()['research'][0]['id']
+   with z.db(True) as c:
+    z.perform(c,'Sales',{'kind':'research_review','research_id':rid,'verdict':'useful','detail':'Relevant official source'})
+    for _ in range(z.WEB_DAILY): c.execute('INSERT INTO zero_web_calls VALUES(?)',(z.time.time(),))
+   self.assertEqual(len(self.get()['research_reviews']),1)
+   with patch.object(z,'web_call') as call:
+    self.assertIn('budget',z.research('Sales','research','different query')[0]['error'])
+    call.assert_not_called()
+ def test_web_url_and_secret_rejection(self):
+  for url in ['file:///etc/passwd','https://user:pass@site.com/','https://localhost/','https://169.254.169.254/','https://private.internal/test','https://example.com:444/','https://x.com\\evil']:
+   self.assertFalse(z.public_source_url(url),url)
+  self.assertEqual(z.public_source_url('https://www.gov.uk/find#anchor'),'https://www.gov.uk/find')
+  self.post('toggle',running=True)
+  with patch.dict(os.environ,{'ZERO_RESEARCH_FREE':'1','TAVILY_API_KEY':'mock'}),patch.object(z,'web_call') as call:
+   self.assertIn('rejected',z.research('CEO','research','tvly-secret-demo')[0]['error'])
+   call.assert_not_called()
+ def test_web_provider_backoff(self):
+  self.post('toggle',running=True)
+  with patch.dict(os.environ,{'ZERO_RESEARCH_FREE':'1','TAVILY_API_KEY':'mock'}),patch.object(z,'web_call',side_effect=z.urllib.error.HTTPError('https://api.tavily.com/search',429,'quota',None,None)) as call:
+   self.assertIn('429',z.research('CEO','research','first query')[0]['error'])
+   self.assertIn('cooling',z.research('Sales','research','second query')[0]['error'])
+   self.assertEqual(call.call_count,1)
+ def test_v06_migration_preserves_records(self):
+  with z.db(True) as c:
+   z.setval(c,'v06','0');z.setval(c,'auto','1')
+   c.execute("INSERT INTO zero_research(role,query,result) VALUES('CEO','legacy','[]')")
+   c.execute("INSERT INTO ledger(amount,note) VALUES(1,'existing')")
+  z.init()
+  self.assertFalse(self.get()['auto'])
+  self.assertEqual(self.get()['balance'],1)
+  self.assertEqual(self.get()['research'][0]['query'],'legacy')
 if __name__=='__main__': unittest.main(verbosity=2)
